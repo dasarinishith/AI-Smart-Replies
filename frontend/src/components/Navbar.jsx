@@ -53,7 +53,7 @@ export default function Navbar({ health, stats, datasetsInfo, onSwitchDataset })
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
           <span style={{ color: 'var(--text-muted)' }}>Valid/Approved:</span>
           <strong style={{ color: 'var(--success-text)' }}>
-            {stats ? (stats.total_conversations - stats.pending_reviews - Math.ceil(stats.invalid_replies / 3)) : 0}
+            {stats ? (stats.valid_conversations ?? 0) : 0}
           </strong>
           <span style={{ color: 'var(--text-muted)' }}>/ {stats?.total_conversations || 0}</span>
         </div>

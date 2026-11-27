@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { UploadCloud, FileSpreadsheet, CheckCircle, AlertCircle, FileCheck, RefreshCw, Layers, ArrowRight, Database } from 'lucide-react';
+import { parseJsonSafe } from '../utils/api';
 
 export default function UploadDataset({ onRefreshStats, setCurrentPage, datasetsInfo, onSwitchDataset }) {
   const [file, setFile] = useState(null);
@@ -26,7 +27,7 @@ export default function UploadDataset({ onRefreshStats, setCurrentPage, datasets
           method: 'POST',
           body: formData,
         });
-        const data = await res.json();
+        const data = await parseJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || 'Could not inspect workbook');
         setInspectedData(data);
         setSelectedSheet(data.recommended_sheet || data.sheets?.[0]?.sheet_name || '');
@@ -36,6 +37,7 @@ export default function UploadDataset({ onRefreshStats, setCurrentPage, datasets
         setInspectedData(null);
       } finally {
         setInspecting(false);
+        e.target.value = '';
       }
     }
   };
@@ -56,7 +58,7 @@ export default function UploadDataset({ onRefreshStats, setCurrentPage, datasets
           original_filename: inspectedData.filename
         })
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || 'Ingestion failed');
 
       setStatusMessage(data.message);
@@ -76,7 +78,7 @@ export default function UploadDataset({ onRefreshStats, setCurrentPage, datasets
 
     try {
       const res = await fetch('/api/load-sample', { method: 'POST' });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || 'Failed to load sample');
       setStatusMessage(data.message);
       await onRefreshStats();
@@ -156,7 +158,7 @@ export default function UploadDataset({ onRefreshStats, setCurrentPage, datasets
 
         <input 
           type="file" 
-          accept=".xlsx, .xls" 
+          accept=".xlsx" 
           id="file-upload" 
           style={{ display: 'none' }} 
           onChange={handleFileChange}

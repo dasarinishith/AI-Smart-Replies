@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { Play, CheckCircle2, AlertTriangle, Shield, Check, ListChecks } from 'lucide-react';
+import { Play, ListChecks } from 'lucide-react';
+import { parseJsonSafe } from '../utils/api';
 
-export default function ReplyValidation({ onRefreshStats, setCurrentPage }) {
+export default function ReplyValidation({ onRefreshStats, setCurrentPage, stats }) {
   const [running, setRunning] = useState(false);
   const [log, setLog] = useState([]);
-  const [batchCount, setBatchCount] = useState(10);
+  const totalSamples = stats?.total_conversations || 120;
 
   const runValidation = async (count) => {
     setRunning(true);
@@ -14,7 +15,7 @@ export default function ReplyValidation({ onRefreshStats, setCurrentPage }) {
       const res = await fetch(`/api/conversations/batch-validate?limit=${count}`, {
         method: 'POST',
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || 'Validation failed');
 
       setLog((prev) => [
@@ -64,21 +65,21 @@ export default function ReplyValidation({ onRefreshStats, setCurrentPage }) {
               </button>
               <button 
                 className="btn btn-secondary" 
-                onClick={() => runValidation(120)} 
+                onClick={() => runValidation(Math.min(Math.max(totalSamples, 1), 500))} 
                 disabled={running}
                 style={{ flex: 1 }}
               >
-                {running ? 'Validating...' : 'Validate All 120 Samples'}
+                {running ? 'Validating...' : `Validate All ${totalSamples} Samples`}
               </button>
             </div>
 
             <div style={{ marginTop: '12px', background: '#f8fafc', padding: '14px', borderRadius: '8px', fontSize: '13px' }}>
               <strong>Execution Pipeline:</strong>
               <ol style={{ paddingLeft: '18px', marginTop: '6px', lineHeight: 1.6, color: 'var(--text-muted)' }}>
-                <li>Step 1: Check Rule 6 (3 unique intents) & Rule 7 (word count 3-4).</li>
+                <li>Step 1: Check Rule 6 (3 unique intents), Rule 7 (3–4 words), and Rule 8 (spelling/grammar).</li>
                 <li>Step 2: Check Rule 14 (punctuation: '?' for question, '.' for non-question).</li>
                 <li>Step 3: Check Rule 15 (avoid repetition across consecutive samples).</li>
-                <li>Step 4: Gemini AI contextual relevance, perspective & naturalness.</li>
+                <li>Step 4: Run Gemini AI checks for contextual relevance, perspective & naturalness.</li>
                 <li>Step 5: Identify invalid replies for alternative generation.</li>
               </ol>
             </div>

@@ -62,6 +62,7 @@ export default function App() {
         currentPage={currentPage} 
         setCurrentPage={setCurrentPage} 
         stats={stats}
+        health={health}
       />
       <div className="main-content">
         <Navbar 
@@ -86,7 +87,6 @@ export default function App() {
             <Dashboard 
               stats={stats} 
               setCurrentPage={setCurrentPage}
-              onTriggerValidation={() => setCurrentPage('validation')}
             />
           )}
 
@@ -111,6 +111,7 @@ export default function App() {
             <ReplyValidation 
               onRefreshStats={fetchStatsAndHealth}
               setCurrentPage={setCurrentPage}
+              stats={stats}
             />
           )}
 
@@ -132,7 +133,7 @@ export default function App() {
           )}
 
           {currentPage === 'settings' && (
-            <Settings />
+            <Settings onSettingsSaved={fetchStatsAndHealth} />
           )}
         </main>
       </div>

@@ -3,11 +3,13 @@ import { Download, FileSpreadsheet, ShieldCheck, CheckCircle2 } from 'lucide-rea
 
 export default function ExportDataset({ stats, datasetsInfo }) {
   const [downloading, setDownloading] = useState(false);
+  const [exportError, setExportError] = useState(null);
   const activeDs = datasetsInfo?.datasets?.find(d => d.is_active) || datasetsInfo?.datasets?.[0];
   const baseName = activeDs?.filename?.replace(/\.xlsx?$/i, '') || 'Smart_Replies';
 
   const handleDownload = async () => {
     setDownloading(true);
+    setExportError(null);
     try {
       const response = await fetch('/api/export');
       if (!response.ok) throw new Error('Export download failed');
@@ -22,7 +24,7 @@ export default function ExportDataset({ stats, datasetsInfo }) {
       a.remove();
       window.URL.revokeObjectURL(url);
     } catch (err) {
-      alert(`Export error: ${err.message}`);
+      setExportError(`Export error: ${err.message}`);
     } finally {
       setDownloading(false);
     }
@@ -68,10 +70,15 @@ export default function ExportDataset({ stats, datasetsInfo }) {
 
       <div className="card" style={{ textAlign: 'center', padding: '36px 24px' }}>
         <FileSpreadsheet size={48} color="var(--primary)" style={{ margin: '0 auto 16px' }} />
-        <h3 style={{ fontSize: '18px', fontWeight: 700 }}>Ready to download corrected workbook</h3>
+        <h3 style={{ fontSize: '18px', fontWeight: 700 }}>Ready to download the corrected workbook</h3>
         <p style={{ color: 'var(--text-muted)', fontSize: '14px', margin: '8px 0 24px' }}>
           File name: <code>{baseName}_Validated_Export.xlsx</code>
         </p>
+        {exportError && (
+          <div style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', background: 'var(--error-bg)', color: 'var(--error-text)', fontSize: '13px' }}>
+            {exportError}
+          </div>
+        )}
 
         <button 
           className="btn btn-primary" 

@@ -1,12 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { Settings as SettingsIcon, Key, CheckCircle, AlertCircle, Save, Sparkles } from 'lucide-react';
+import { parseJsonSafe } from '../utils/api';
 
-export default function Settings() {
-  const [model, setModel] = useState('gemini-3.5-flash');
+export default function Settings({ onSettingsSaved }) {
+  const [model, setModel] = useState('gemini-3.5-flash-lite');
   const [autoCorrect, setAutoCorrect] = useState(true);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [maskedKey, setMaskedKey] = useState('');
   const [statusMessage, setStatusMessage] = useState(null);
+  const [statusError, setStatusError] = useState(false);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -16,8 +18,8 @@ export default function Settings() {
   const fetchSettings = async () => {
     try {
       const res = await fetch('/api/settings');
-      const data = await res.json();
-      setModel(data.gemini_model || 'gemini-3.8-flash');
+      const data = await parseJsonSafe(res);
+      setModel(data.gemini_model || 'gemini-3.5-flash-lite');
       setAutoCorrect(data.auto_correction_enabled);
       setMaskedKey(data.masked_api_key || '');
     } catch (err) {
@@ -29,6 +31,7 @@ export default function Settings() {
     e.preventDefault();
     setLoading(true);
     setStatusMessage(null);
+    setStatusError(false);
     try {
       const payload = {
         model_name: model,
@@ -41,13 +44,16 @@ export default function Settings() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || 'Failed to update settings');
 
+      setStatusError(false);
       setStatusMessage('Settings updated successfully.');
       setApiKeyInput('');
       fetchSettings();
+      if (onSettingsSaved) onSettingsSaved();
     } catch (err) {
+      setStatusError(true);
       setStatusMessage(`Error: ${err.message}`);
     } finally {
       setLoading(false);
@@ -64,7 +70,16 @@ export default function Settings() {
       </div>
 
       {statusMessage && (
-        <div className="card" style={{ marginBottom: '20px', padding: '12px 16px', background: 'var(--success-bg)', color: 'var(--success-text)' }}>
+        <div
+          className="card"
+          style={{
+            marginBottom: '20px',
+            padding: '12px 16px',
+            background: statusError ? 'var(--error-bg)' : 'var(--success-bg)',
+            borderColor: statusError ? 'var(--error-border)' : 'var(--success-border)',
+            color: statusError ? 'var(--error-text)' : 'var(--success-text)'
+          }}
+        >
           {statusMessage}
         </div>
       )}
@@ -83,7 +98,8 @@ export default function Settings() {
             value={model} 
             onChange={(e) => setModel(e.target.value)}
           >
-            <option value="gemini-3.5-flash">gemini-3.5-flash (Recommended Fast & High Quota)</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Recommended Fast & High Quota)</option>
+            <option value="gemini-3.5-flash">gemini-3.5-flash (High Accuracy)</option>
             <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Ultra-Fast Batch Mode)</option>
             <option value="gemini-3.8-flash">gemini-3.8-flash</option>
           </select>

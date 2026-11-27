@@ -7,7 +7,7 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "smart_replies.db")
 def get_connection():
     conn = sqlite3.connect(DB_PATH, timeout=60.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=60000;")
     return conn
 
@@ -26,6 +26,7 @@ def get_db():
 def init_db():
     with get_db() as conn:
         cursor = conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
         
         # Datasets table
         cursor.execute("""
@@ -128,8 +129,15 @@ def init_db():
         )
         """)
         
-        cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('model_name', 'gemini-3.5-flash')")
+        cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('model_name', 'gemini-3.5-flash-lite')")
         cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_correction_enabled', '1')")
+
+        # Indexes for fast lookups across large/multi-sheet workbooks
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_conversations_dataset_row ON conversations(dataset_id, row_index)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_conversations_dataset_status ON conversations(dataset_id, status)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_replies_conv_idx ON replies(conversation_id, reply_index)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_vr_conv ON validation_results(conversation_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_vr_reply ON validation_results(reply_id)")
 
 if __name__ == "__main__":
     init_db()

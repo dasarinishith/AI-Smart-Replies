@@ -11,8 +11,10 @@ import {
   Check,
   XCircle,
   ShieldAlert,
-  Wand2
+  Wand2,
+  Scale
 } from 'lucide-react';
+import { parseJsonSafe } from '../utils/api';
 
 export default function ExcelSheetView({ onSelectConversation, setCurrentPage, onRefreshStats, activeDatasetId }) {
   const [data, setData] = useState(null);
@@ -28,7 +30,8 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
     setLoading(true);
     try {
       const res = await fetch('/api/excel-view');
-      const json = await res.json();
+      const json = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(json.detail || 'Could not load Excel data');
       setData(json);
     } catch (err) {
       console.error('Error fetching Excel view:', err);
@@ -38,11 +41,50 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
   };
 
   useEffect(() => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+    setJobState(null);
+    setNotification(null);
     fetchExcelData();
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
     };
   }, [activeDatasetId]);
+
+  const pollJob = (job, onDoneText) => {
+    setJobState(job);
+    if (pollRef.current) clearInterval(pollRef.current);
+    pollRef.current = setInterval(async () => {
+      try {
+        const jRes = await fetch(`/api/jobs/${job.job_id}`);
+        if (!jRes.ok) {
+          clearInterval(pollRef.current);
+          pollRef.current = null;
+          setJobState(null);
+          await fetchExcelData();
+          return;
+        }
+        const jData = await parseJsonSafe(jRes);
+        setJobState(jData);
+
+        if (jData.status === 'completed') {
+          clearInterval(pollRef.current);
+          pollRef.current = null;
+          await fetchExcelData();
+          if (onRefreshStats) onRefreshStats();
+          setNotification({ type: 'success', text: onDoneText(jData) });
+        } else if (jData.status === 'failed') {
+          clearInterval(pollRef.current);
+          pollRef.current = null;
+          setNotification({ type: 'error', text: `Job error: ${jData.error}` });
+        }
+      } catch (err) {
+        console.error('Polling error:', err);
+      }
+    }, 750);
+  };
 
   const startAuditJob = async (autoApply) => {
     if (autoApply && !window.confirm('Run Brutal AI + Python Audit & Auto-Apply verified fixes for every failing reply? (Original conversations will remain 100% untouched.)')) {
@@ -51,44 +93,30 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
     setNotification(null);
     try {
       const res = await fetch(`/api/audit-all?auto_apply=${autoApply}`, { method: 'POST' });
-      const job = await res.json();
+      const job = await parseJsonSafe(res);
       if (!res.ok) throw new Error(job.detail || 'Could not start audit job');
-      setJobState(job);
+      pollJob(job, (jData) =>
+        autoApply
+          ? `Completed across ${jData.total} rows: detected ${jData.issues_detected} issues and applied ${jData.fixes_applied} verified fixes!`
+          : `Brutal Deep Audit finished across ${jData.total} rows: ${jData.issues_detected} reply issues detected with verified fixes ready!`
+      );
+    } catch (err) {
+      setNotification({ type: 'error', text: err.message });
+    }
+  };
 
-      if (pollRef.current) clearInterval(pollRef.current);
-      pollRef.current = setInterval(async () => {
-        try {
-          const jRes = await fetch(`/api/jobs/${job.job_id}`);
-          if (!jRes.ok) {
-            clearInterval(pollRef.current);
-            pollRef.current = null;
-            setJobState(null);
-            await fetchExcelData();
-            return;
-          }
-          const jData = await jRes.json();
-          setJobState(jData);
-
-          if (jData.status === 'completed') {
-            clearInterval(pollRef.current);
-            pollRef.current = null;
-            await fetchExcelData();
-            if (onRefreshStats) onRefreshStats();
-            setNotification({
-              type: 'success',
-              text: autoApply
-                ? `Completed across ${jData.total} rows: detected ${jData.issues_detected} issues and applied ${jData.fixes_applied} verified fixes!`
-                : `Brutal Deep Audit finished across ${jData.total} rows: ${jData.issues_detected} reply issues detected with verified fixes ready!`
-            });
-          } else if (jData.status === 'failed') {
-            clearInterval(pollRef.current);
-            pollRef.current = null;
-            setNotification({ type: 'error', text: `Audit error: ${jData.error}` });
-          }
-        } catch (err) {
-          console.error('Polling error:', err);
-        }
-      }, 750);
+  const startBalanceJob = async () => {
+    if (!window.confirm('Balance all 9 intents evenly across all conversations? This keeps 3 unique intents per row and generates context-specific 3-4 word replies for reassigned slots.')) {
+      return;
+    }
+    setNotification(null);
+    try {
+      const res = await fetch('/api/balance-intents', { method: 'POST' });
+      const job = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(job.detail || 'Could not start balance job');
+      pollJob(job, (jData) =>
+        `All 9 intents balanced evenly across ${jData.total} conversations (${jData.fixes_applied} replies updated cleanly)!`
+      );
     } catch (err) {
       setNotification({ type: 'error', text: err.message });
     }
@@ -124,7 +152,7 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
       a.remove();
       window.URL.revokeObjectURL(url);
     } catch (err) {
-      alert(err.message);
+      setNotification({ type: 'error', text: err.message });
     }
   };
 
@@ -146,6 +174,14 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
   const isRunning = jobState && (jobState.status === 'starting' || jobState.status === 'running');
   const progressPct = jobState && jobState.total > 0 ? Math.round((jobState.processed / jobState.total) * 100) : 0;
 
+  // Compute live 9-intent distribution across active sheet
+  const intentCounts = {};
+  records.forEach(r => {
+    (r.replies || []).forEach(rep => {
+      if (rep.intent) intentCounts[rep.intent] = (intentCounts[rep.intent] || 0) + 1;
+    });
+  });
+
   return (
     <div className="page-container" style={{ maxWidth: '100%', padding: '24px 32px' }}>
       {/* Top Banner Toolbar */}
@@ -163,7 +199,7 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
             )}
           </div>
           <p className="page-description">
-            Viewing all {data?.total_records || 0} records at once in original Excel structure. Original conversations are strictly read-only.
+            Viewing all {data?.total_records || 0} records at once in the original Excel structure. Original conversations are strictly read-only.
           </p>
         </div>
 
@@ -178,6 +214,15 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
           </button>
 
           <button 
+            className="btn btn-secondary"
+            onClick={startBalanceJob}
+            disabled={isRunning || records.length === 0}
+            style={{ borderColor: '#7c3aed', color: '#5b21b6', background: '#f5f3ff' }}
+          >
+            <Scale size={16} /> {isRunning && jobState?.job_type === 'balance' ? 'Balancing...' : '⚖️ Balance All 9 Intents'}
+          </button>
+
+          <button 
             className="btn btn-primary"
             onClick={() => startAuditJob(true)}
             disabled={isRunning || records.length === 0}
@@ -186,7 +231,7 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
               boxShadow: '0 4px 14px rgba(124, 58, 237, 0.35)'
             }}
           >
-            <Sparkles size={16} /> {isRunning && jobState?.auto_apply ? 'Solving All...' : '⚡ Brutal Audit & Auto-Fix All'}
+            <Sparkles size={16} /> {isRunning && jobState?.auto_apply && jobState?.job_type !== 'balance' ? 'Solving All...' : '⚡ Brutal Audit & Auto-Fix All'}
           </button>
 
           <button 
@@ -205,7 +250,11 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', fontSize: '13px', fontWeight: 700, color: '#4c1d95' }}>
             <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <RefreshCw size={15} className="animate-spin" />
-              {jobState.auto_apply ? 'Running Brutal 15-Rule Audit & Applying Verified Fixes...' : 'Running Brutal 15-Rule AI + Python Audit...'}
+              {jobState.job_type === 'balance'
+                ? 'Balancing All 9 Intents Contextually Across Conversations...'
+                : jobState.auto_apply
+                  ? 'Running Brutal 15-Rule Audit & Applying Verified Fixes...'
+                  : 'Running Brutal 15-Rule AI + Python Audit...'}
             </span>
             <span>{jobState.processed} / {jobState.total} rows ({progressPct}%)</span>
           </div>
@@ -231,6 +280,20 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
         >
           {notification.type === 'error' ? <AlertCircle size={18} /> : <CheckCircle2 size={18} />}
           <span style={{ fontSize: '14px', fontWeight: 600 }}>{notification.text}</span>
+        </div>
+      )}
+
+      {/* 9-Intent Live Distribution Strip */}
+      {Object.keys(intentCounts).length > 0 && (
+        <div className="card" style={{ marginBottom: '14px', padding: '10px 16px', background: '#faf5ff', borderColor: '#e9d5ff' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12px' }}>
+            <strong style={{ color: '#4c1d95', marginRight: '4px' }}>9-Intent Distribution:</strong>
+            {Object.entries(intentCounts).sort((a, b) => b[1] - a[1]).map(([intentName, cnt]) => (
+              <span key={intentName} className="badge badge-purple" style={{ fontSize: '11px', padding: '3px 9px' }}>
+                {intentName}: <strong>{cnt}</strong>
+              </span>
+            ))}
+          </div>
         </div>
       )}
 
@@ -375,7 +438,7 @@ export default function ExcelSheetView({ onSelectConversation, setCurrentPage, o
                                 <span style={{ fontWeight: 600, color: rep.is_valid ? '#0f172a' : 'var(--error-text)' }}>
                                   {rep.reply_text || <em style={{ opacity: 0.6 }}>(empty)</em>}
                                 </span>
-                                <span style={{ fontSize: '10px', color: rep.word_count in [3,4] || (rep.word_count === 3 || rep.word_count === 4) ? 'var(--text-muted)' : 'var(--error)', fontFamily: 'JetBrains Mono, monospace' }}>
+                                <span style={{ fontSize: '10px', color: (rep.word_count === 3 || rep.word_count === 4) ? 'var(--text-muted)' : 'var(--error)', fontFamily: 'JetBrains Mono, monospace' }}>
                                   ({rep.word_count}w)
                                 </span>
                               </div>

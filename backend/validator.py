@@ -46,6 +46,8 @@ COMMON_TYPOS = {
     "embarassed": "embarrassed",
     "neccessary": "necessary",
     "becuase": "because",
+    "becuse": "because",
+    "beacuse": "because",
     "teh": "the",
     "alot": "a lot",
     "wierd": "weird",
@@ -56,6 +58,24 @@ COMMON_TYPOS = {
     "buisness": "business",
     "wich": "which",
     "thier": "their",
+    "recieved": "received",
+    "thnaks": "thanks",
+    "thansk": "thanks",
+    "helfpul": "helpful",
+    "probaly": "probably",
+    "probly": "probably",
+    "realy": "really",
+    "shoudl": "should",
+    "coudl": "could",
+    "woudl": "would",
+    "plase": "please",
+    "plese": "please",
+    "availabe": "available",
+    "tomorow": "tomorrow",
+    "todya": "today",
+    "havent": "haven't",
+    "hasnt": "hasn't",
+    "hadnt": "hadn't",
     "dont": "don't",
     "cant": "can't",
     "wont": "won't",
@@ -95,18 +115,18 @@ def count_words(text: str) -> int:
 
 def check_word_count(text: str) -> Tuple[bool, str, int]:
     """
-    Rule 7: Every reply must contain strictly 3–4 words, preferably 3.
+    Rule 7: Every reply must contain strictly 3–4 words (use 4 words if 3 words sounds clipped or incomplete).
     """
     if not text or not text.strip():
         return False, "Failed: Reply is empty (0 words). Must be strictly 3–4 words.", 0
     wc = count_words(text)
+    unit = "word" if wc == 1 else "words"
     if wc in (3, 4):
-        pref = " (ideal 3 words)" if wc == 3 else " (acceptable 4 words)"
-        return True, f"Passed: Reply contains {wc} words{pref}.", wc
+        return True, f"Passed: Reply contains {wc} words.", wc
     elif wc < 3:
-        return False, f"Failed: Too short ({wc} words). Must be strictly 3–4 words.", wc
+        return False, f"Failed: Too short ({wc} {unit}). Must be strictly 3–4 words.", wc
     else:
-        return False, f"Failed: Too long ({wc} words). Must be strictly 3–4 words.", wc
+        return False, f"Failed: Too long ({wc} {unit}). Must be strictly 3–4 words.", wc
 
 def check_punctuation(text: str, intent: str) -> Tuple[bool, str]:
     """
@@ -117,17 +137,16 @@ def check_punctuation(text: str, intent: str) -> Tuple[bool, str]:
         
     trimmed = text.strip()
     is_question_intent = intent.strip().lower() == "question"
+
+    if re.search(r'[.?!]{2,}$', trimmed):
+        return False, "Failed: Repeated or mixed ending punctuation is not allowed."
     
     if is_question_intent:
-        if trimmed.endswith("??") or trimmed.endswith("?!") or trimmed.endswith("!?"):
-            return False, "Failed: Repeated or mixed ending punctuation. Use a single '?'."
         if trimmed.endswith("?"):
             return True, "Passed: Question ends with '?'."
         else:
             return False, f"Failed: Question intent must end with '?'. Found: '{trimmed[-1]}'"
     else:
-        if trimmed.endswith(".."):
-            return False, "Failed: Ellipsis/double period not allowed. End with single '.'."
         if trimmed.endswith("."):
             return True, "Passed: Non-question reply ends with a full stop '.'."
         elif trimmed.endswith("?"):
@@ -164,12 +183,18 @@ def check_intent_cue_mismatch(text: str, intent: str) -> Tuple[bool, str]:
     
     if i_lower != "question" and t.endswith("?"):
         return False, f"Failed: Reply ends with '?' (interrogative) but intent is '{intent}'."
-    if i_lower != "question" and t_lower.startswith(QUESTION_STARTERS) and not t_lower.startswith(("can we ", "could you ", "please ", "would you ")):
-        # Note: 'Could you...' can be Request, so only flag clear wh-questions without '.' vs '?'
-        if t_lower.startswith(("what ", "why ", "how ", "when ", "where ", "who ", "which ")):
-            return False, f"Failed: Interrogative phrasing '{t}' mismatches assigned intent '{intent}'."
-    if i_lower == "question" and t_lower.startswith(("yes,", "no,", "yes ", "no ", "sure,", "thanks", "thank you", "sorry")):
+    if i_lower != "question" and t_lower.startswith(("what ", "why ", "how ", "when ", "where ", "who ", "which ")):
+        return False, f"Failed: Interrogative phrasing '{t}' mismatches assigned intent '{intent}'."
+    if i_lower == "question" and t_lower.startswith(("yes,", "no,", "yes ", "no.", "no i ", "no it ", "no that ", "sure,", "thanks", "thank you", "sorry")):
         return False, f"Failed: Reply '{t}' starts like a statement/response, not a Question."
+    if i_lower == "apology" and re.search(r'\b(thank|thanks|grateful|appreciate)\b', t_lower) and not re.search(r'\b(sorry|apologize|apologies)\b', t_lower):
+        return False, f"Failed: Reply '{t}' expresses Gratitude, not Apology."
+    if i_lower == "gratitude" and t_lower.startswith(("sorry", "i apologize", "my apologies")) and not re.search(r'\b(thank|thanks|grateful|appreciate)\b', t_lower):
+        return False, f"Failed: Reply '{t}' expresses Apology, not Gratitude."
+    if i_lower == "agreement" and t_lower.startswith(("no,", "sorry,", "i disagree")):
+        return False, f"Failed: Reply '{t}' uses negative phrasing for 'Agreement'."
+    if i_lower == "rejection" and t_lower.startswith(("yes,", "sure,", "i agree")):
+        return False, f"Failed: Reply '{t}' uses affirmative phrasing for 'Rejection'."
     return True, "Passed: No deterministic intent cue mismatch."
 
 def check_intent_uniqueness(intents: List[str]) -> Tuple[bool, str]:
@@ -191,42 +216,90 @@ def check_intent_uniqueness(intents: List[str]) -> Tuple[bool, str]:
         dup_names = ", ".join([d.capitalize() for d in duplicates])
         return False, f"Failed: Duplicate intent found: {dup_names}. All 3 intents must be unique."
 
+TELEGRAPHIC_GRAMMAR_PATTERNS = [
+    (r'\bcall\s+silly\b', "Missing object: e.g. 'Don't call it silly.' (4 words)"),
+    (r'\bthat\s+is\s+(plan|victory|idea)\b', "Missing article 'a': e.g. 'That's a good plan.' (4 words)"),
+    (r'\btake\s+rest\b', "Missing determiner: e.g. 'Yes, take some rest.' (4 words)"),
+    (r'\btrust\s+coach\b', "Missing determiner: e.g. 'No, trust your coach.' (4 words)"),
+    (r'\bfor\s+advice\b', "Missing article 'the': e.g. 'Thanks for the advice.' (4 words)"),
+    (r'\bare\s+steps\b', "Missing article 'the': e.g. 'Where are the steps?' (4 words)"),
+    (r'\buse\s+board\b', "Missing article 'the/a': e.g. 'No, use a kickboard.' (4 words)"),
+    (r'\bhold\s+wall\b', "Missing article 'the': e.g. 'Hold the wall occasionally.' (4 words)"),
+    (r'\bdeadlines\s+stress[\.\?!]$', "Incomplete verb: e.g. 'No, deadlines cause stress.' (4 words)"),
+    (r'\bsplashes\s+fine\b', "Missing verb: e.g. 'No, splashing is fine.' (4 words)"),
+    (r'\bwait\s+later\b', "Ungrammatical phrasing: e.g. 'No, wait until later.' (4 words)"),
+    (r'\bfind\s+rhythm\b', "Missing determiner: e.g. 'No, find your rhythm.' (4 words)"),
+    (r'\bkeep\s+close\b', "Missing object: e.g. 'No, keep them close.' (4 words)"),
+    (r'\bhow\s+small\s+steps\b', "Ungrammatical phrasing: use a natural 4-word question"),
+    (r',\s*then[\.\?!]$', "Awkward trailing ', then': rewrite naturally in 4 words"),
+    (r',\s*true[\.\?!]$', "Awkward trailing ', true': rewrite naturally in 4 words"),
+    (r'\bdecide\s+one\b', "Ungrammatical 'decide one': use 'Yes, let's pick one.' (4 words)"),
+    (r'\bdepends\s+on\s+mood\b', "Missing determiner: use 'Maybe, I'll decide later.' (4 words)"),
+    (r'\bpain\s+in\s+shoulders\b', "Missing determiner: use 'Do your shoulders hurt?' (4 words)"),
+    (r'\bcount\s+strokes\s+to\s+track\b', "Clipped phrasing: use 'Try counting your strokes.' (4 words)"),
+    (r'\bdepends\s+on\s+dizziness\b', "Clipped phrasing: use 'Maybe, if you recover.' (4 words)"),
+    (r'^no,\s*one\s+more[\.\?!]$', "Clipped phrasing: use 'No, try one more.' (4 words)"),
+    (r'^sure,\s*two\s+again[\.\?!]$', "Clipped phrasing: use 'Sure, let's do two.' (4 words)"),
+    (r'\btell\s+me\s+duration\b', "Missing article: use 'Tell me the duration.' (4 words) or 'How long is that?' (4 words)"),
+    (r'^sorry,\s*i\s+am\s+(unsure|not\s+sure)\b', "Mixed intent (Apology + Uncertain): keep a pure single intent!"),
+]
+
+OVERUSED_FILLERS = {"honestly", "truly"}
+
 def check_grammar_deterministic(text: str) -> Tuple[bool, str]:
     """
     Rule 8 (Deterministic grammar & orthography):
-    Checks capitalization, spacing, and common spelling/contraction typos.
+    Checks capitalization, spacing, spelling typos, and clipped/telegraphic ungrammatical 3-word phrases.
     """
     if not text or not text.strip():
         return False, "Failed: Reply is empty."
     s = text.strip()
     
-    # Capitalization check
+    # Capitalization check on first alphabetic character
     first_alpha = next((c for c in s if c.isalpha()), None)
-    if first_alpha and first_alpha.islower() and s[0].isalpha():
-        return False, f"Failed: Reply must start with an uppercase letter ('{s[0]}')."
+    if first_alpha and first_alpha.islower():
+        return False, f"Failed: Reply must start with an uppercase letter ('{first_alpha}')."
         
-    # Double spaces or space before punctuation
+    # Double spaces or spacing issues around punctuation
     if "  " in s:
         return False, "Failed: Contains double spaces."
     if re.search(r'\s+[.,?!]', s):
         return False, "Failed: Unnecessary space before punctuation."
+    if re.search(r',[A-Za-z]', s):
+        return False, "Failed: Missing space after comma."
+
+    # Standalone English pronoun 'I' and its contractions must always be capitalized
+    if re.search(r"\bi(?:'m|'ll|'ve|'d)?\b(?!\.e\.|\.g\.)", s):
+        return False, "Failed: Pronoun 'I' must always be capitalized."
         
     # Spelling & missing-apostrophe contraction typos
     words = re.findall(r"\b[a-zA-Z']+\b", s.lower())
     for w in words:
         if w in COMMON_TYPOS:
             return False, f"Failed: Spelling/grammar typo detected ('{w}' should be '{COMMON_TYPOS[w]}')."
-            
-    return True, "Passed: Deterministic spelling and capitalization OK."
 
-def check_redundancy_deterministic(text: str, all_replies: Optional[List[str]] = None, idx: int = 0) -> Tuple[bool, str]:
+    # Clipped/telegraphic grammar mistakes (use 4 words instead of breaking grammar!)
+    s_lower = s.lower()
+    for pat, msg in TELEGRAPHIC_GRAMMAR_PATTERNS:
+        if re.search(pat, s_lower):
+            return False, f"Failed: Ungrammatical or clipped phrasing — {msg}."
+            
+    return True, "Passed: Deterministic spelling and grammar OK."
+
+def check_redundancy_deterministic(text: Optional[str], all_replies: Optional[List[str]] = None, idx: int = 0) -> Tuple[bool, str]:
     """
-    Rule 11 (Python check): Immediate repeated words or duplicate replies within the same conversation.
+    Rule 11 (Python check): Immediate repeated words, overused filler adverbs ('honestly'/'truly'),
+    or duplicate replies within the same conversation.
     """
-    words = [w.lower() for w in re.findall(r"\b[\w'-]+\b", text)]
+    safe_text = text or ""
+    words = [w.lower() for w in re.findall(r"\b[\w'-]+\b", safe_text)]
     for i in range(len(words) - 1):
         if words[i] == words[i+1]:
             return False, f"Failed: Immediate word repetition '{words[i]} {words[i]}'."
+
+    for filler in OVERUSED_FILLERS:
+        if filler in words:
+            return False, f"Failed: Overused filler word '{filler}' detected. Use natural direct phrasing (4 words if needed)."
             
     if all_replies:
         curr_clean = text.strip().lower()

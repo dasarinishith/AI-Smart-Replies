@@ -6,12 +6,10 @@ import {
   Layers, 
   ArrowRight, 
   BarChart3, 
-  ShieldCheck, 
-  Check, 
-  AlertCircle
+  ShieldCheck
 } from 'lucide-react';
 
-export default function Dashboard({ stats, setCurrentPage, onTriggerValidation }) {
+export default function Dashboard({ stats, setCurrentPage }) {
   const metricCards = [
     { title: 'Total Conversations', value: stats?.total_conversations || 0, icon: Layers, type: 'neutral' },
     { title: 'Total Replies', value: stats?.total_replies || 0, icon: Layers, type: 'neutral' },

@@ -14,20 +14,26 @@ logger = logging.getLogger("gemini_service")
 
 # Recommended models ordered by reliability, speed, and quota availability
 MODEL_FALLBACK_CHAIN = [
+    "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.1-flash-lite",
+    "gemma-4-26b-a4b-it",
     "gemini-3.8-flash"
 ]
 FAST_FALLBACK_CHAIN = [
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash",
+    "gemma-4-26b-a4b-it",
     "gemini-3.8-flash"
 ]
 DEFAULT_MODEL = MODEL_FALLBACK_CHAIN[0]
 
-# Track temporarily rate-limited / overloaded models to prevent wasted calls across batches
+# Track temporarily rate-limited / overloaded models and cache client per API key
 MODEL_COOLDOWN: Dict[str, float] = {}
 COOLDOWN_LOCK = threading.Lock()
+_CLIENT_LOCK = threading.Lock()
+_CLIENT_CACHE: Dict[str, Any] = {"key": None, "client": None}
 
 def get_api_key() -> str:
     key = os.getenv("GEMINI_API_KEY", "")
@@ -37,22 +43,36 @@ def get_client():
     api_key = get_api_key()
     if not api_key:
         raise ValueError("GEMINI_API_KEY is not configured in backend/.env")
-    from google import genai
-    from google.genai import types
-    return genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(
-            timeout=25000,
-            retry_options=types.HttpRetryOptions(attempts=1)
+    with _CLIENT_LOCK:
+        if _CLIENT_CACHE["client"] is not None and _CLIENT_CACHE["key"] == api_key:
+            return _CLIENT_CACHE["client"]
+        from google import genai
+        from google.genai import types
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=25000,
+                retry_options=types.HttpRetryOptions(attempts=1)
+            )
         )
-    )
+        _CLIENT_CACHE["key"] = api_key
+        _CLIENT_CACHE["client"] = client
+        return client
 
 def _clean_json_text(raw_text: str) -> str:
-    s = raw_text.strip()
-    if s.startswith("```"):
-        s = re.sub(r'^```(?:json)?\s*', '', s)
-        s = re.sub(r'\s*```$', '', s)
-    return s.strip()
+    s = (raw_text or "").strip()
+    fence_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', s, flags=re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(s):
+        if ch in "{[":
+            try:
+                _, end = decoder.raw_decode(s[idx:])
+                return s[idx:idx + end].strip()
+            except json.JSONDecodeError:
+                continue
+    return s
 
 def _is_in_cooldown(model_name: str) -> bool:
     now = time.time()
@@ -74,8 +94,11 @@ def _call_gemini_json(prompt: str, model: str = DEFAULT_MODEL, allow_fallback: b
     chain = FAST_FALLBACK_CHAIN if fast_mode else MODEL_FALLBACK_CHAIN
     if allow_fallback:
         ordered = [model] + [m for m in chain if m != model]
-        # Move cooled-down models to the back rather than dropping completely
-        models_to_try = [m for m in ordered if not _is_in_cooldown(m)] + [m for m in ordered if _is_in_cooldown(m)]
+        # Skip models currently in cooldown completely so we don't stall on exhausted quotas
+        active_models = [m for m in ordered if not _is_in_cooldown(m)]
+        if not active_models:
+            return {"success": False, "data": None, "error": "All models are temporarily rate-limited/in cooldown."}
+        models_to_try = active_models
     else:
         models_to_try = [model]
 
@@ -83,13 +106,14 @@ def _call_gemini_json(prompt: str, model: str = DEFAULT_MODEL, allow_fallback: b
 
     for m in models_to_try:
         try:
+            cfg = {"temperature": temperature}
+            # Gemma models may not accept response_mime_type='application/json' cleanly on all endpoints
+            if not m.startswith("gemma"):
+                cfg["response_mime_type"] = "application/json"
             response = client.models.generate_content(
                 model=m,
                 contents=prompt,
-                config={
-                    "response_mime_type": "application/json",
-                    "temperature": temperature
-                }
+                config=cfg
             )
             cleaned = _clean_json_text(response.text)
             data = json.loads(cleaned)
@@ -97,7 +121,9 @@ def _call_gemini_json(prompt: str, model: str = DEFAULT_MODEL, allow_fallback: b
         except Exception as e:
             last_err = e
             err_str = str(e)
-            if "429" in err_str or "503" in err_str or "RESOURCE_EXHAUSTED" in err_str or "UNAVAILABLE" in err_str:
+            if "PerDay" in err_str or "FreeTier" in err_str:
+                _mark_cooldown(m, 600.0)
+            elif "429" in err_str or "503" in err_str or "RESOURCE_EXHAUSTED" in err_str or "UNAVAILABLE" in err_str or "504" in err_str:
                 _mark_cooldown(m, 90.0)
             logger.warning(f"Gemini call failed with model {m}: {e}")
 
@@ -136,8 +162,8 @@ Reply 3: "{replies[2] if len(replies) > 2 else ''}" | Assigned Intent: "{intents
    - Polite declines ("I'm not ready yet.", "Not today.") -> Rejection (NOT Disapproval!).
    - Replies must fit one of the 9 allowed intents accurately without inventing unaccepted categories.
 5. Single Intent: Conveys ONLY ONE clear intent (not mixed).
-8. Grammar: Zero spelling typos (e.g. 'defnitely'), zero grammar errors, natural punctuation.
-9. Tone: Simple, conversational, natural register matching the chat.
+8. Grammar: Zero spelling typos, zero missing articles/pronouns/objects (e.g. 'Don't call silly.', 'That is plan.', 'No, trust coach.', 'Thanks for advice.', 'No, wait later.'). If a 3-word reply sounds ungrammatical or clipped, it MUST be rewritten as a complete 4-word sentence!
+9. Tone: Simple, conversational, natural register matching the chat. NO repetitive filler adverbs like "honestly" or "truly" (especially at the end like ", honestly.").
 10. Logical Consistency: Makes logical sense given everything said prior.
 11. Redundancy: No filler or repetitive phrasing.
 12. Assumptions: Does not invent facts, prices, events, or plans not supported by the chat.
@@ -213,11 +239,11 @@ STRICT RULES FOR EVERY REPLY:
   * Trap 3: Empathetic/acknowledging remarks ("That sounds exhausting.") must align strictly with one of the 9 allowed intents (e.g. Agreement if affirming, or replace with a clear Agreement/Question/Suggestion).
 - Rule 5 (Single Intent): Only ONE clear intent per reply.
 - Rule 6 (Intent Uniqueness): All 3 replies in a conversation MUST have 3 DIFFERENT intents!
-- Rule 7 (Word Count): STRICTLY 3 or 4 words (prefer 3 words!). Never 0, 1, 2, or 5+ words.
-- Rule 8 (Grammar/Spelling): Zero typos (e.g., 'defnitely' -> 'definitely'), proper capitalization.
-- Rule 9 (Tone): Natural conversational tone matching the chat.
+- Rule 7 (Word Count & Completeness): STRICTLY 3 or 4 words. CRITICAL RULE: BOTH 3-word AND 4-word replies are 100% VALID! NEVER mark a grammatically complete 4-word reply as failing Word Count, and NEVER shorten a natural 4-word reply into a clipped 3-word phrase! Whenever a 3-word reply feels clipped, drops an article/pronoun/object, or doesn't make grammatical sense, ALWAYS use a complete, natural 4-word sentence!
+- Rule 8 (Grammar/Spelling): ZERO typos and ZERO clipped/broken grammar (reject e.g. 'Don't call silly.', 'No, trust coach.', 'That is plan.', 'Thanks for advice.', 'No, deadlines stress.', 'No, wait later.', 'No, splashes fine.', 'Warm up first, then.', 'How small steps?').
+- Rule 9 (Tone & No Filler Overuse): Natural conversational tone. NEVER use repetitive filler words like "honestly" or "truly" (especially at the end like ", honestly." or ", truly.").
 - Rule 10 (Logical Consistency): Logically consistent with prior turns.
-- Rule 11 (Redundancy): No duplicated words or duplicate replies in same conversation.
+- Rule 11 (Redundancy): No duplicated words, no overused filler adverbs ('honestly'/'truly'), and no duplicate replies in same conversation.
 - Rule 12 (Assumptions): Do not invent unsupported facts.
 - Rule 13 (Clarity): Clear and concise.
 - Rule 14 (Punctuation): Question intent MUST end with '?'. All other 8 intents MUST end with '.'.
@@ -283,9 +309,9 @@ CONVERSATION:
 TASK:
 Generate ONE valid Smart Reply for the next responding speaker that satisfies ALL constraints:
 1. Target Intent: "{target_intent}" (Must NOT overlap with sibling intents: {other_intents})
-2. Word Count: STRICTLY 3 or 4 words (prefer 3 words!). Count every single word carefully!
+2. Word Count & Grammar: STRICTLY 3 or 4 words. CRITICAL: Never drop articles or objects to force 3 words—if a 3-word reply doesn't make full grammatical sense, ALWAYS use a complete, natural 4-word sentence!
 3. Punctuation: {punct_rule}.
-4. Tone: Natural, simple, conversational matching the chat.
+4. Tone & Clean Phrasing: Natural, simple, conversational. NEVER use filler words like "honestly" or "truly".
 5. Speaker Perspective: Speaks as the person responding NEXT to the last turn.
 6. Must directly fix these issues: {', '.join(failing_reasons) if failing_reasons else 'Ensure 100% accuracy.'}
 
@@ -298,3 +324,73 @@ Return ONLY valid JSON:
 }}
 """
     return _call_gemini_json(prompt, model=model, allow_fallback=True, fast_mode=fast_mode, temperature=0.25)
+
+
+def generate_balanced_replies_batch_with_gemini(
+    items: List[Dict[str, Any]],
+    underused_intents: Optional[List[str]] = None,
+    overused_intents: Optional[List[str]] = None,
+    model: str = DEFAULT_MODEL
+) -> Dict[str, Any]:
+    """
+    Context-aware intent balancing:
+    Given a batch of conversations, identifies which overused slots (e.g. Agreement, Rejection)
+    can GENUINELY and NATURALLY be rewritten into underused intents (e.g. Apology, Disapproval,
+    Request, Gratitude) WITHOUT ever violating contextual relevance, speaker perspective,
+    or introducing unsupported assumptions.
+    """
+    under_str = ", ".join(underused_intents or ["Apology", "Disapproval", "Request", "Gratitude"])
+    over_str = ", ".join(overused_intents or ["Agreement", "Rejection", "Suggestion", "Question", "Uncertain"])
+
+    prompt = f"""
+You are an expert conversational smart-reply author and dataset balancer.
+Currently across the dataset:
+- OVERUSED intents (too frequent): {over_str}
+- UNDERUSED intents (need more natural examples): {under_str}
+
+GOAL:
+For each conversation below, diversify its 3 replies by replacing 1 (or 2) OVERUSED slots with UNDERUSED intents **ONLY WHEN THEY GENUINELY AND NATURALLY FIT THE EXACT CONVERSATION!**
+
+ABSOLUTE NON-NEGOTIABLE RULES:
+1. CONTEXTUAL RELEVANCE & ZERO ASSUMPTIONS:
+   - ONLY rewrite a slot if the new intent fits the LAST TURN OF THE CHAT 100% naturally!
+   - NEVER thank someone for a "tip", "advice", "offer", or "suggestion" unless they ACTUALLY gave one in the chat!
+   - NEVER say "Sorry, I am busy" or "Sorry, I can't join" unless the last speaker ACTUALLY invited you or asked for a favor!
+   - NEVER say "Sorry, I have none" unless the last speaker asked to borrow/use an item!
+   - NEVER mix two intents (do NOT write "Sorry, I am unsure." — that mixes Apology + Uncertain!).
+   - Examples of GENUINE natural fits:
+     * Apology: ONLY when declining an invitation/request ("Sorry, I can't join.", "Sorry, I am busy.") OR expressing sympathy for pain/difficulty shared by the speaker ("Sorry your legs hurt.", "Sorry you felt nervous.").
+     * Gratitude: ONLY when the speaker gave advice, reassurance, a helpful tip, or an offer ("Thanks for the tip.", "Thanks for offering that.", "Thanks for sharing that.").
+     * Request: ONLY when asking the speaker for something logical next ("Please keep me posted.", "Please share those tips.", "Show me next time.").
+     * Disapproval: ONLY when criticizing/objecting to something negative/risky/harsh in the chat ("He was too strict.", "That sounds pretty harsh.", "That doesn't sound safe.").
+     * Question / Suggestion / Uncertain: Always make sure they fit naturally as well!
+2. PREFER REWRITING `Agreement` AND `Rejection` SLOTS FIRST (since those are most overused!), keeping `Apology`, `Disapproval`, `Request`, `Gratitude` untouched.
+3. 3 UNIQUE INTENTS PER CONVERSATION: All 3 final intents in each conversation MUST be strictly distinct among the 9 allowed categories:
+   [Agreement, Rejection, Uncertain, Question, Suggestion, Disapproval, Request, Gratitude, Apology].
+4. WORD COUNT & GRAMMAR: Strictly 3 or 4 words. ALWAYS use 4 words if 3 words drops an article/pronoun! Zero spelling typos.
+5. NO FILLERS: NEVER use "honestly" or "truly".
+6. PUNCTUATION: Question MUST end with '?'; all other 8 intents MUST end with '.'.
+7. SPEAKER PERSPECTIVE: Reply strictly from the person responding NEXT to the last turn.
+8. VARIETY: Do NOT repeat the exact same reply text across consecutive conversations!
+
+INPUT CONVERSATIONS (JSON):
+{json.dumps(items, ensure_ascii=False)}
+
+Return ONLY valid JSON:
+{{
+  "results": [
+    {{
+      "conv_id": 123,
+      "rewrites": [
+        {{
+          "reply_index": 1,
+          "target_intent": "Disapproval",
+          "reply": "That sounds too harsh."
+        }}
+      ]
+    }}
+  ]
+}}
+(If NO overused slot in a conversation can genuinely take an underused intent without sounding forced, return `"rewrites": []`!)
+"""
+    return _call_gemini_json(prompt, model=model, allow_fallback=True, fast_mode=True, temperature=0.3)

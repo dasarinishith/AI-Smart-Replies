@@ -20,6 +20,7 @@ class ReplyDetail(BaseModel):
     is_modified: bool
     suggested_reply_text: Optional[str] = None
     suggested_intent: Optional[str] = None
+    suggestion_reason: Optional[str] = None
     status: str # 'valid', 'invalid', 'needs_review', 'pending'
     word_count: int
     validation_results: List[ValidationRuleResult] = []
@@ -61,6 +62,7 @@ class DashboardStats(BaseModel):
     invalid_replies: int
     pending_reviews: int
     approved_conversations: int
+    valid_conversations: int = 0
     completion_percentage: float
     intent_distribution: Dict[str, int]
     rule_pass_rates: Dict[str, Dict[str, Any]]

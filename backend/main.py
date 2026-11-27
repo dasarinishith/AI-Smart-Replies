@@ -5,11 +5,13 @@ import shutil
 import tempfile
 import threading
 import logging
+from difflib import SequenceMatcher
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional, Dict, Any
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel
 
 from database import init_db, get_db, DB_PATH
@@ -27,6 +29,7 @@ from excel_processor import (
     load_sheet_records,
     load_smart_replies_sheet,
     export_corrected_workbook,
+    build_clean_workbook,
     ALLOWED_INTENTS,
     CANONICAL_INTENT_MAP
 )
@@ -42,11 +45,15 @@ from validator import (
 from gemini_service import (
     evaluate_conversation_with_gemini,
     audit_and_fix_batch_with_gemini,
+    generate_balanced_replies_batch_with_gemini,
     get_api_key
 )
 from reply_generator import (
     generate_and_verify_alternative,
-    verify_candidate_strict
+    verify_candidate_strict,
+    smart_local_repair,
+    compute_balanced_intent_plan,
+    _create_template_fallback
 )
 
 logger = logging.getLogger("main")
@@ -62,10 +69,17 @@ app = FastAPI(
     version="2.0.0"
 )
 
+_allowed_origins = [
+    o.strip() for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
+    ).split(",") if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -77,6 +91,28 @@ SAMPLE_FILE_PATH = os.path.abspath(
 # In-memory job tracker for background brutal audit / solve tasks
 JOBS: Dict[str, Dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+MAX_JOBS_HISTORY = 50
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+def _register_dataset_job(dataset_id: int, meta: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure only one audit/balance job runs per dataset at a time and prune stale finished jobs."""
+    with JOBS_LOCK:
+        for existing in JOBS.values():
+            if existing.get("dataset_id") == dataset_id and existing.get("status") in ("starting", "running"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Another job is already running for this dataset. Please wait for it to finish."
+                )
+        finished_ids = [jid for jid, j in JOBS.items() if j.get("status") in ("completed", "failed")]
+        if len(finished_ids) > MAX_JOBS_HISTORY:
+            for stale_id in finished_ids[:-MAX_JOBS_HISTORY]:
+                JOBS.pop(stale_id, None)
+
+        job_id = uuid.uuid4().hex[:12]
+        entry = {"job_id": job_id, "dataset_id": dataset_id, **meta}
+        JOBS[job_id] = entry
+        return dict(entry)
 
 
 def get_active_dataset_id(cursor) -> int:
@@ -105,16 +141,26 @@ def set_active_dataset_id(cursor, dataset_id: int):
 def get_active_model(cursor) -> str:
     cursor.execute("SELECT value FROM settings WHERE key = 'model_name'")
     row = cursor.fetchone()
-    return row["value"] if row and row["value"] else "gemini-3.8-flash"
+    return row["value"] if row and row["value"] else "gemini-3.5-flash-lite"
+
+
+def get_auto_correction_enabled(cursor) -> bool:
+    cursor.execute("SELECT value FROM settings WHERE key = 'auto_correction_enabled'")
+    row = cursor.fetchone()
+    return (row["value"] == "1") if row and row["value"] is not None else True
 
 
 @app.get("/api/health")
 def health_check():
     key = get_api_key()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        active_model = get_active_model(cursor)
     return {
         "status": "healthy",
         "gemini_api_configured": bool(key and len(key) > 5),
-        "db_connected": os.path.exists(DB_PATH)
+        "db_connected": os.path.exists(DB_PATH),
+        "active_model": active_model
     }
 
 
@@ -133,7 +179,7 @@ def get_settings():
     masked_key = (api_key[:6] + "..." + api_key[-4:]) if len(api_key) > 10 else "Not configured"
 
     return {
-        "gemini_model": settings_dict.get("model_name", "gemini-3.8-flash"),
+        "gemini_model": settings_dict.get("model_name", "gemini-3.5-flash-lite"),
         "auto_correction_enabled": settings_dict.get("auto_correction_enabled", "1") == "1",
         "masked_api_key": masked_key,
         "allowed_intents": ALLOWED_INTENTS,
@@ -160,9 +206,26 @@ def update_settings(payload: SettingsUpdateRequest):
 
     if payload.gemini_api_key:
         env_path = os.path.join(os.path.dirname(__file__), ".env")
+        clean_key = payload.gemini_api_key.strip()
+        existing_lines: List[str] = []
+        if os.path.exists(env_path):
+            with open(env_path, "r") as f:
+                existing_lines = f.readlines()
+        updated = False
+        new_lines: List[str] = []
+        for line in existing_lines:
+            if line.strip().startswith("GEMINI_API_KEY="):
+                new_lines.append(f"GEMINI_API_KEY={clean_key}\n")
+                updated = True
+            else:
+                new_lines.append(line)
+        if not updated:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
+            new_lines.append(f"GEMINI_API_KEY={clean_key}\n")
         with open(env_path, "w") as f:
-            f.write(f"GEMINI_API_KEY={payload.gemini_api_key.strip()}\n")
-        os.environ["GEMINI_API_KEY"] = payload.gemini_api_key.strip()
+            f.writelines(new_lines)
+        os.environ["GEMINI_API_KEY"] = clean_key
 
     return {"success": True, "message": "Settings updated successfully"}
 
@@ -305,20 +368,70 @@ def _ingest_records(records: list, filename: str, sheet_name: str, source_file_p
     return dataset_id
 
 
+def _validate_excel_filename(filename: Optional[str]) -> str:
+    """Validate and return a safe uploaded .xlsx filename."""
+    clean_name = os.path.basename((filename or "").strip())
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Missing Excel filename.")
+    if clean_name.lower().endswith('.xls'):
+        raise HTTPException(status_code=400, detail="Legacy .xls format is not supported. Please save your workbook as .xlsx and upload again.")
+    if not clean_name.lower().endswith('.xlsx'):
+        raise HTTPException(status_code=400, detail="Invalid file type. Please upload an Excel (.xlsx) file.")
+    return clean_name
+
+
+def _save_upload_with_limit(file: UploadFile, dest_path: str, max_bytes: int = MAX_UPLOAD_BYTES):
+    """Stream uploaded Excel file to disk while enforcing a strict maximum byte limit."""
+    written = 0
+    try:
+        with open(dest_path, "wb") as buffer:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Excel file exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB."
+                    )
+                buffer.write(chunk)
+    except HTTPException:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        raise
+
+
+def _cleanup_stale_uploads(max_age_seconds: int = 86400):
+    """Remove unreferenced preview/upload files older than max_age_seconds."""
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT source_file_path FROM datasets WHERE source_file_path IS NOT NULL")
+            referenced = {os.path.basename(r["source_file_path"]) for r in cursor.fetchall() if r["source_file_path"]}
+        cutoff = time.time() - max_age_seconds
+        for name in os.listdir(UPLOADS_DIR):
+            if name in referenced:
+                continue
+            fpath = os.path.join(UPLOADS_DIR, name)
+            if os.path.isfile(fpath) and os.path.getmtime(fpath) < cutoff:
+                os.remove(fpath)
+    except Exception as e:
+        logger.debug(f"Stale upload cleanup skipped: {e}")
+
+
 @app.post("/api/inspect-excel")
 async def inspect_uploaded_excel(file: UploadFile = File(...)):
     """
     Uploads an Excel file to backend/uploads/ and inspects all available sheets
     so the user can select ANY sheet or proceed with the smart recommendation.
     """
-    if not file.filename.endswith(('.xlsx', '.xls')):
-        raise HTTPException(status_code=400, detail="Invalid file type. Please upload an Excel (.xlsx) file.")
-
-    safe_name = f"{uuid.uuid4().hex[:8]}_{os.path.basename(file.filename)}"
+    _cleanup_stale_uploads()
+    original_name = _validate_excel_filename(file.filename)
+    safe_name = f"{uuid.uuid4().hex[:8]}_{original_name}"
     saved_path = os.path.join(UPLOADS_DIR, safe_name)
 
-    with open(saved_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    _save_upload_with_limit(file, saved_path)
 
     try:
         info = inspect_workbook(saved_path)
@@ -374,14 +487,11 @@ async def upload_dataset(
     - If 'Smart Replies' + 'Sheet1' exist (Learning_to_Swim10.xlsx), defaults strictly to 'Smart Replies' and ignores 'Sheet1'.
     - Otherwise uses `sheet_name` if provided, or the auto-detected primary data sheet.
     """
-    if not file.filename.endswith(('.xlsx', '.xls')):
-        raise HTTPException(status_code=400, detail="Invalid file type. Please upload an Excel (.xlsx) file.")
-
-    safe_name = f"{uuid.uuid4().hex[:8]}_{os.path.basename(file.filename)}"
+    original_name = _validate_excel_filename(file.filename)
+    safe_name = f"{uuid.uuid4().hex[:8]}_{original_name}"
     saved_path = os.path.join(UPLOADS_DIR, safe_name)
 
-    with open(saved_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    _save_upload_with_limit(file, saved_path)
 
     try:
         info = inspect_workbook(saved_path)
@@ -389,7 +499,7 @@ async def upload_dataset(
         records, meta = load_sheet_records(saved_path, sheet_name=target_sheet)
         dataset_id = _ingest_records(
             records,
-            file.filename,
+            original_name,
             meta["sheet_name"],
             saved_path,
             has_header=meta["has_header"]
@@ -397,7 +507,7 @@ async def upload_dataset(
         return {
             "success": True,
             "dataset_id": dataset_id,
-            "filename": file.filename,
+            "filename": original_name,
             "total_conversations": len(records),
             "sheet_used": meta["sheet_name"],
             "available_sheets": [s["sheet_name"] for s in info["sheets"]],
@@ -458,6 +568,9 @@ def get_dashboard_stats():
         cursor.execute("SELECT COUNT(*) as c FROM conversations WHERE dataset_id = ? AND status = 'approved'", (dataset_id,))
         approved_convs = cursor.fetchone()["c"]
 
+        cursor.execute("SELECT COUNT(*) as c FROM conversations WHERE dataset_id = ? AND status IN ('valid', 'approved')", (dataset_id,))
+        valid_convs = cursor.fetchone()["c"]
+
         completion = (approved_convs / total_convs * 100.0) if total_convs > 0 else 0.0
 
         cursor.execute("""
@@ -495,6 +608,7 @@ def get_dashboard_stats():
         invalid_replies=invalid_replies,
         pending_reviews=pending_reviews,
         approved_conversations=approved_convs,
+        valid_conversations=valid_convs,
         completion_percentage=round(completion, 1),
         intent_distribution=intent_dist,
         rule_pass_rates=rule_stats
@@ -684,42 +798,65 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                 "det_failures": det_failures_by_idx
             })
 
-        # Step 2: Concurrent Batched Gemini Audit (6 conversations per batch, 4 workers)
-        BATCH_SIZE = 6
+        # Fetch auto-correction setting once
+        with get_db() as conn:
+            cursor = conn.cursor()
+            auto_correct_enabled = get_auto_correction_enabled(cursor)
+
+        # Step 2: Concurrent Batched Gemini Audit (20 conversations per batch, 3 workers)
+        BATCH_SIZE = 20
         batches = [batch_inputs[i:i + BATCH_SIZE] for i in range(0, len(batch_inputs), BATCH_SIZE)]
         ai_results_by_conv: Dict[int, Any] = {}
+        batch_phase_target = max(1, int(total * 0.7)) if batches else 0
+        batch_done_rows = 0
 
         def _process_batch(batch):
-            res = audit_and_fix_batch_with_gemini(batch, model=model, fast_mode=False)
+            res = audit_and_fix_batch_with_gemini(batch, model=model, fast_mode=True)
             return batch, res
 
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=3) as executor:
             futures = [executor.submit(_process_batch, b) for b in batches]
             for fut in as_completed(futures):
                 batch, res = fut.result()
-                if res.get("success") and res.get("data"):
-                    for item_res in res["data"].get("results", []):
-                        cid = item_res.get("conv_id")
-                        if cid is not None:
-                            ai_results_by_conv[int(cid)] = item_res
+                if res.get("success") and res.get("data") is not None:
+                    raw_data = res["data"]
+                    raw_list = raw_data if isinstance(raw_data, list) else (raw_data.get("results", []) if isinstance(raw_data, dict) else [])
+                    for item_res in raw_list:
+                        if isinstance(item_res, dict):
+                            cid = item_res.get("conv_id")
+                            if cid is not None:
+                                ai_results_by_conv[int(cid)] = item_res
 
+                batch_done_rows = min(total, batch_done_rows + len(batch))
                 with JOBS_LOCK:
-                    JOBS[job_id]["processed"] = min(total, JOBS[job_id]["processed"] + len(batch))
+                    JOBS[job_id]["processed"] = min(batch_phase_target, int((batch_done_rows / total) * batch_phase_target))
 
         # Step 3: Verify & Repair every suggestion strictly with Python, then persist
         issues_detected = 0
         fixes_generated = 0
         fixes_applied = 0
+        running_window: List[List[str]] = []
 
-        for c in convs:
+        for conv_i, c in enumerate(convs):
             cid = c["id"]
             r_rows = replies_by_conv.get(cid, [])
             det = det_by_conv[cid]
             ai_item = ai_results_by_conv.get(cid)
             ai_replies = ai_item.get("replies", []) if ai_item else []
+            ai_evaluated = bool(ai_item) and len(ai_replies) >= 3
+
+            # Map AI reply objects strictly by reply_index (falling back to positional index)
+            ar_by_slot: Dict[int, Dict[str, Any]] = {}
+            for pos, ar_raw in enumerate(ai_replies):
+                if isinstance(ar_raw, dict):
+                    r_idx = ar_raw.get("reply_index")
+                    slot = (int(r_idx) - 1) if (r_idx is not None and 1 <= int(r_idx) <= 3) else pos
+                    if 0 <= slot < 3:
+                        ar_by_slot[slot] = ar_raw
 
             curr_replies = [r["current_reply_text"] for r in r_rows]
             curr_intents = [r["current_intent"] for r in r_rows]
+            recent_flat = [x for grp in running_window[-3:] for x in grp]
 
             # Build strictly verified suggestions & rule records
             verified_suggestions: List[Dict[str, Any]] = []
@@ -728,10 +865,10 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
 
             # Gather planned intents across the 3 slots to guarantee Rule 6 uniqueness
             planned_intents = list(curr_intents)
-            if ai_replies and len(ai_replies) == 3:
+            if len(ar_by_slot) == 3:
                 cand_intents = []
                 for idx in range(3):
-                    ar = ai_replies[idx]
+                    ar = ar_by_slot.get(idx, {})
                     si = str(ar.get("suggested_intent") or curr_intents[idx]).strip().rstrip('.').strip()
                     si = CANONICAL_INTENT_MAP.get(si.lower(), si)
                     cand_intents.append(si)
@@ -748,22 +885,36 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                             break
                 seen_intents.add(planned_intents[idx].lower())
 
+            conv_rule6_failed = any(not cr["passed"] and cr["rule_id"] == 6 for cr in det["conversation_level"])
+            conv_rule15_failed = any(not cr["passed"] and cr["rule_id"] == 15 for cr in det["conversation_level"])
+
             for idx, r_row in enumerate(r_rows):
                 det_rules = det["reply_level"].get(idx, [])
                 det_failed = [rr for rr in det_rules if not rr["passed"]]
                 if det_failed:
                     reply_all_passed[idx] = False
 
-                ar = ai_replies[idx] if idx < len(ai_replies) else None
+                rep_repeated_in_window = any(
+                    SequenceMatcher(None, curr_replies[idx].strip().lower(), prev.strip().lower()).ratio() >= 0.90
+                    for prev in recent_flat if prev and curr_replies[idx].strip()
+                )
+                if rep_repeated_in_window:
+                    reply_all_passed[idx] = False
+
+                ar = ar_by_slot.get(idx)
                 ai_failed_rules = []
                 if ar:
-                    ai_failed_rules = ar.get("failed_rules", []) or []
-                    if not ar.get("passed_ai", True) or len(ai_failed_rules) > 0:
+                    raw_ai_fails = ar.get("failed_rules", []) or []
+                    # Python is authoritative for deterministic rules 7, 14 — ignore LLM false positives on word count/punct
+                    det_passed_ids = {rr["rule_id"] for rr in det_rules if rr["passed"]}
+                    ai_failed_rules = [
+                        f for f in raw_ai_fails
+                        if isinstance(f, dict) and not (f.get("rule_id") in (7, 14) and f.get("rule_id") in det_passed_ids)
+                    ]
+                    if len(ai_failed_rules) > 0:
                         reply_all_passed[idx] = False
 
-                # Also if conversation-level Rule 6 or 15 failed, treat affected replies as needing fix
-                conv_rule6_failed = any(not cr["passed"] and cr["rule_id"] == 6 for cr in det["conversation_level"])
-                needs_fix = (not reply_all_passed[idx]) or conv_rule6_failed
+                needs_fix = (not reply_all_passed[idx]) or conv_rule6_failed or (conv_rule15_failed and rep_repeated_in_window)
 
                 if needs_fix:
                     issues_detected += 1
@@ -773,25 +924,46 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                 sugg_intent = planned_intents[idx]
                 fix_reason = str(ar.get("fix_reason", "")).strip() if ar else ""
                 other_intents = [planned_intents[j] for j in range(3) if j != idx]
+                intent_changed = sugg_intent.strip().lower() != (curr_intents[idx] or "").strip().lower()
 
                 if needs_fix or not sugg_text:
                     cand_ok, cand_reasons, _ = verify_candidate_strict(sugg_text, sugg_intent, other_intents)
-                    if not cand_ok:
-                        # Targeted fast Gemini retry + guaranteed fallback
-                        fail_hints = [x["details"] for x in det_failed] + [f.get("reason", "") for f in ai_failed_rules] + cand_reasons
-                        repaired = generate_and_verify_alternative(
-                            chat=c["original_chat"],
-                            target_intent=sugg_intent,
-                            other_intents=other_intents,
-                            failing_reasons=fail_hints,
-                            model=model,
-                            max_retries=2
-                        )
-                        sugg_text = repaired["suggested_reply"]
-                        sugg_intent = repaired["suggested_intent"]
-                        if not fix_reason:
-                            fix_reason = repaired["reasoning"]
-                    fixes_generated += 1
+                    cand_rep = any(
+                        SequenceMatcher(None, sugg_text.strip().lower(), prev.strip().lower()).ratio() >= 0.90
+                        for prev in recent_flat if prev and sugg_text
+                    )
+                    if not cand_ok or cand_rep:
+                        if not auto_apply and not auto_correct_enabled:
+                            sugg_text = ""
+                            fix_reason = fix_reason or "Automated suggestions disabled in Settings."
+                        else:
+                            # Only run local repair if intent did NOT change and reply wasn't a Rule 15 repeat
+                            has_semantic_fail = any(f.get("rule_id") in (1, 2, 10, 12) for f in ai_failed_rules)
+                            local_fix = None if (has_semantic_fail or intent_changed or rep_repeated_in_window) else smart_local_repair(curr_replies[idx], sugg_intent, other_intents)
+                            if local_fix:
+                                sugg_text = local_fix["suggested_reply"]
+                                sugg_intent = local_fix["suggested_intent"]
+                                if not fix_reason:
+                                    fix_reason = local_fix["reasoning"]
+                            else:
+                                fail_hints = [x["details"] for x in det_failed] + [f.get("reason", "") for f in ai_failed_rules] + cand_reasons
+                                if conv_rule15_failed and rep_repeated_in_window:
+                                    fail_hints.append("Avoid repeating replies used in the previous 3 rows.")
+                                repaired = generate_and_verify_alternative(
+                                    chat=c["original_chat"],
+                                    target_intent=sugg_intent,
+                                    other_intents=other_intents,
+                                    failing_reasons=fail_hints,
+                                    model=model,
+                                    max_retries=2,
+                                    avoid_replies=recent_flat
+                                )
+                                sugg_text = repaired["suggested_reply"]
+                                sugg_intent = repaired["suggested_intent"]
+                                if not fix_reason:
+                                    fix_reason = repaired["reasoning"]
+                    if sugg_text:
+                        fixes_generated += 1
                 else:
                     # Already valid; keep sharper suggestion if AI supplied one and it passes Python checks
                     if sugg_text:
@@ -865,11 +1037,10 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                 conv_all_ok = det["is_valid"] and all(reply_all_passed)
 
                 if auto_apply:
-                    # Apply verified suggestions to any reply that failed
                     final_texts = []
                     final_intents = []
                     for idx, vs in enumerate(verified_suggestions):
-                        if vs["needs_fix"]:
+                        if vs["needs_fix"] and vs["sugg_text"]:
                             new_t = vs["sugg_text"]
                             new_i = vs["sugg_intent"]
                             fixes_applied += 1
@@ -891,8 +1062,8 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                             (new_t, new_i, wc, 1 if is_mod else 0, vs["sugg_text"], vs["sugg_intent"], vs["reason"], vs["rid"])
                         )
 
-                    # Re-verify deterministically after auto-apply!
-                    post_det = validate_deterministic_all(c["original_chat"], final_texts, final_intents)
+                    # Re-verify deterministically after auto-apply including consecutive row window!
+                    post_det = validate_deterministic_all(c["original_chat"], final_texts, final_intents, prev_window=running_window[-3:])
                     for cr in post_det["conversation_level"]:
                         cursor.execute(
                             """
@@ -902,7 +1073,10 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                             (cid, cr["rule_id"], cr["rule_name"], 1 if cr["passed"] else 0, cr["status"], cr["details"], cr["evaluated_by"])
                         )
                     for idx, r_row in enumerate(r_rows):
+                        slot_det_ok = True
                         for rr in post_det["reply_level"].get(idx, []):
+                            if not rr["passed"]:
+                                slot_det_ok = False
                             cursor.execute(
                                 """
                                 INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
@@ -910,17 +1084,34 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                                 """,
                                 (cid, r_row["id"], idx + 1, rr["rule_id"], rr["rule_name"], 1 if rr["passed"] else 0, rr["status"], rr["details"], rr["evaluated_by"])
                             )
-                        for ai_rid in (1, 2, 3, 5, 9, 10, 12, 13):
-                            cursor.execute(
-                                """
-                                INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
-                                VALUES (?, ?, ?, ?, ?, 1, 'passed', 'Verified & compliant.', 'gemini')
-                                """,
-                                (cid, r_row["id"], idx + 1, ai_rid, RULE_NAMES[ai_rid])
-                            )
+                        if not slot_det_ok:
+                            cursor.execute("UPDATE replies SET status = 'invalid' WHERE id = ?", (r_row["id"],))
+                        if ai_evaluated:
+                            for ai_rid in (1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13):
+                                cursor.execute(
+                                    """
+                                    INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
+                                    VALUES (?, ?, ?, ?, ?, 1, 'passed', 'Verified & compliant.', 'gemini')
+                                    """,
+                                    (cid, r_row["id"], idx + 1, ai_rid, RULE_NAMES[ai_rid])
+                                )
+                    if not ai_evaluated:
+                        cursor.execute(
+                            """
+                            INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
+                            VALUES (?, NULL, NULL, 1, 'AI Evaluation Pending', 1, 'warning', 'Gemini AI unavailable for this row; only deterministic checks ran.', 'gemini')
+                            """,
+                            (cid,)
+                        )
 
-                    final_conv_status = "approved" if post_det["is_valid"] else "invalid"
+                    if not post_det["is_valid"]:
+                        final_conv_status = "invalid"
+                    elif ai_evaluated:
+                        final_conv_status = "approved"
+                    else:
+                        final_conv_status = "pending"
                     cursor.execute("UPDATE conversations SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (final_conv_status, cid))
+                    running_window.append(final_texts)
                 else:
                     # Audit-only mode: DO NOT alter current replies; save brutal findings + instant verified suggestions
                     for cr in det["conversation_level"]:
@@ -939,6 +1130,14 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                             """,
                             (cid, vr["reply_id"], vr["reply_index"], vr["rule_id"], vr["rule_name"], vr["passed"], vr["status"], vr["details"], vr["evaluated_by"])
                         )
+                    if not ai_evaluated:
+                        cursor.execute(
+                            """
+                            INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
+                            VALUES (?, NULL, NULL, 1, 'AI Evaluation Pending', 1, 'warning', 'Gemini AI unavailable for this row; only deterministic checks ran.', 'gemini')
+                            """,
+                            (cid,)
+                        )
                     for idx, vs in enumerate(verified_suggestions):
                         rep_status = "valid" if reply_all_passed[idx] else "invalid"
                         cursor.execute(
@@ -949,8 +1148,17 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                             """,
                             (vs["sugg_text"], vs["sugg_intent"], vs["reason"], rep_status, vs["rid"])
                         )
-                    final_conv_status = "valid" if conv_all_ok else "invalid"
+                    if not conv_all_ok:
+                        final_conv_status = "invalid"
+                    elif ai_evaluated:
+                        final_conv_status = "valid"
+                    else:
+                        final_conv_status = "pending"
                     cursor.execute("UPDATE conversations SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (final_conv_status, cid))
+                    running_window.append(curr_replies)
+
+            with JOBS_LOCK:
+                JOBS[job_id]["processed"] = min(total, batch_phase_target + int(((conv_i + 1) / total) * (total - batch_phase_target)))
 
         with get_db() as conn:
             cursor = conn.cursor()
@@ -987,24 +1195,20 @@ def start_brutal_audit(auto_apply: bool = Query(False)):
         cursor.execute("SELECT COUNT(*) as c FROM conversations WHERE dataset_id = ?", (dataset_id,))
         total = cursor.fetchone()["c"]
 
-    job_id = uuid.uuid4().hex[:12]
-    with JOBS_LOCK:
-        JOBS[job_id] = {
-            "job_id": job_id,
-            "dataset_id": dataset_id,
-            "auto_apply": auto_apply,
-            "status": "starting",
-            "processed": 0,
-            "total": total,
-            "issues_detected": 0,
-            "fixes_generated": 0,
-            "fixes_applied": 0,
-            "error": None
-        }
+    job = _register_dataset_job(dataset_id, {
+        "auto_apply": auto_apply,
+        "status": "starting",
+        "processed": 0,
+        "total": total,
+        "issues_detected": 0,
+        "fixes_generated": 0,
+        "fixes_applied": 0,
+        "error": None
+    })
 
-    t = threading.Thread(target=_execute_brutal_audit_job, args=(job_id, dataset_id, auto_apply, model), daemon=True)
+    t = threading.Thread(target=_execute_brutal_audit_job, args=(job["job_id"], dataset_id, auto_apply, model), daemon=True)
     t.start()
-    return JOBS[job_id]
+    return job
 
 
 @app.get("/api/jobs/{job_id}")
@@ -1014,6 +1218,309 @@ def get_job_status(job_id: str):
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         return dict(job)
+
+
+def _execute_balance_intents_job(job_id: str, dataset_id: int, model: str):
+    """
+    Context-aware intent balancing across the active dataset:
+    - Identifies overused vs underused intents dynamically.
+    - Prompts Gemini with full chat context to rewrite overused slots ONLY where an underused
+      intent genuinely and naturally fits (never forcing nonsensical intents!).
+    - Strictly enforces 3 unique intents per row (Rule 6), 3-4 grammatical words (Rules 7 & 8),
+      zero 'honestly'/'truly' fillers (Rule 11), and zero consecutive repetition (Rule 15).
+    """
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, row_index, original_chat FROM conversations WHERE dataset_id = ? ORDER BY row_index ASC", (dataset_id,))
+            convs = [dict(c) for c in cursor.fetchall()]
+            for cv in convs:
+                cursor.execute("SELECT * FROM replies WHERE conversation_id = ? ORDER BY reply_index ASC", (cv["id"],))
+                cv["replies"] = [dict(r) for r in cursor.fetchall()]
+
+        total = len(convs)
+        with JOBS_LOCK:
+            JOBS[job_id]["total"] = max(total, 1)
+            JOBS[job_id]["status"] = "running"
+
+        if total == 0:
+            with JOBS_LOCK:
+                JOBS[job_id]["processed"] = 1
+                JOBS[job_id]["status"] = "completed"
+            return
+
+        # Compute current intent counts and target (~total_replies / 9)
+        counts = {i: 0 for i in ALLOWED_INTENTS}
+        for cv in convs:
+            for r in cv["replies"]:
+                if r["current_intent"] in counts:
+                    counts[r["current_intent"]] += 1
+
+        target_per_intent = (total * 3) // len(ALLOWED_INTENTS)
+        underused = sorted([i for i in ALLOWED_INTENTS if counts[i] < target_per_intent], key=lambda x: counts[x])
+        overused = sorted([i for i in ALLOWED_INTENTS if counts[i] > target_per_intent], key=lambda x: -counts[x])
+
+        if not underused:
+            underused = sorted(ALLOWED_INTENTS, key=lambda x: counts[x])[:4]
+        if not overused:
+            overused = sorted(ALLOWED_INTENTS, key=lambda x: -counts[x])[:4]
+
+        # Batch conversations (20 per batch) for Gemini contextual balancing
+        BATCH_SIZE = 20
+        batch_payloads = []
+        for cv in convs:
+            batch_payloads.append({
+                "conv_id": cv["id"],
+                "chat": cv["original_chat"],
+                "current_replies": [
+                    {
+                        "reply_index": r["reply_index"],
+                        "reply": r["current_reply_text"],
+                        "intent": r["current_intent"]
+                    }
+                    for r in cv["replies"]
+                ]
+            })
+
+        batches = [batch_payloads[i:i + BATCH_SIZE] for i in range(0, len(batch_payloads), BATCH_SIZE)]
+        rewrites_by_conv: Dict[int, List[Dict[str, Any]]] = {}
+
+        def _run_balance_batch(b):
+            return b, generate_balanced_replies_batch_with_gemini(
+                b,
+                underused_intents=underused,
+                overused_intents=overused,
+                model=model
+            )
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futs = [executor.submit(_run_balance_batch, b) for b in batches]
+            for fut in as_completed(futs):
+                b, res = fut.result()
+                if res.get("success") and res.get("data") is not None:
+                    raw = res["data"]
+                    res_list = raw if isinstance(raw, list) else (raw.get("results", []) if isinstance(raw, dict) else [])
+                    for item in res_list:
+                        if isinstance(item, dict) and item.get("conv_id") is not None:
+                            cid = int(item["conv_id"])
+                            rewrites_by_conv[cid] = item.get("rewrites", []) or []
+                with JOBS_LOCK:
+                    JOBS[job_id]["processed"] = min(total, JOBS[job_id]["processed"] + len(b))
+
+        # Step 1: Collect deterministically verified contextual rewrites in memory
+        recent_window: List[List[str]] = []
+        running_counts = dict(counts)
+        max_cap = target_per_intent + max(6, int(target_per_intent * 0.2))
+        candidates_by_cid: Dict[int, Dict[str, Any]] = {}
+
+        for cv in convs:
+            cid = cv["id"]
+            r_rows = cv["replies"]
+            prev_texts = [r["current_reply_text"] for r in r_rows]
+            prev_intents = [r["current_intent"] for r in r_rows]
+            curr_texts = list(prev_texts)
+            curr_intents = list(prev_intents)
+            c_rewrites = rewrites_by_conv.get(cid, [])
+            recent_flat = [x for grp in recent_window[-3:] for x in grp]
+            modified_slots = set()
+
+            for rw in c_rewrites:
+                if not isinstance(rw, dict):
+                    continue
+                r_idx = rw.get("reply_index")
+                new_intent = str(rw.get("target_intent", "")).strip().rstrip('.').strip()
+                new_intent = CANONICAL_INTENT_MAP.get(new_intent.lower(), new_intent)
+                cand_text = str(rw.get("reply", "")).strip()
+
+                if not r_idx or not (1 <= int(r_idx) <= 3):
+                    continue
+                slot_i = int(r_idx) - 1
+                old_intent = curr_intents[slot_i]
+
+                if new_intent == old_intent or new_intent not in ALLOWED_INTENTS:
+                    continue
+                old_is_invalid = old_intent not in ALLOWED_INTENTS
+                if not old_is_invalid and running_counts.get(old_intent, 0) <= target_per_intent:
+                    continue
+                if not old_is_invalid and running_counts.get(new_intent, 0) >= max_cap:
+                    continue
+
+                other_intents = [curr_intents[j] for j in range(3) if j != slot_i]
+                ok, _, _ = verify_candidate_strict(cand_text, new_intent, other_intents)
+                is_rep = any(cand_text.strip().lower() == prev.strip().lower() for prev in recent_flat)
+
+                if ok and not is_rep:
+                    curr_texts[slot_i] = cand_text
+                    curr_intents[slot_i] = new_intent
+                    if not old_is_invalid:
+                        running_counts[old_intent] = max(0, running_counts.get(old_intent, 0) - 1)
+                    running_counts[new_intent] = running_counts.get(new_intent, 0) + 1
+                    modified_slots.add(slot_i)
+
+            candidates_by_cid[cid] = {
+                "cv": cv,
+                "prev_texts": prev_texts,
+                "prev_intents": prev_intents,
+                "curr_texts": curr_texts,
+                "curr_intents": curr_intents,
+                "modified_slots": modified_slots
+            }
+            recent_window.append(curr_texts)
+
+        # Step 2 (Adversarial Critic Gate): Brutally audit modified conversations with Gemini;
+        # revert any rewritten slot that fails Context, Perspective, Intent Accuracy, Single Intent, or Assumptions!
+        critic_inputs = [
+            {
+                "id": cid,
+                "chat": info["cv"]["original_chat"],
+                "replies": info["curr_texts"],
+                "intents": info["curr_intents"],
+                "det_failures": {}
+            }
+            for cid, info in candidates_by_cid.items()
+            if info["modified_slots"]
+        ]
+        critic_batches = [critic_inputs[i:i + 20] for i in range(0, len(critic_inputs), 20)]
+        critic_res_by_cid: Dict[int, Any] = {}
+
+        def _run_critic(b):
+            return audit_and_fix_batch_with_gemini(b, model=model, fast_mode=True)
+
+        if critic_batches:
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                for res in [f.result() for f in [executor.submit(_run_critic, b) for b in critic_batches]]:
+                    if res.get("success") and res.get("data") is not None:
+                        raw_d = res["data"]
+                        r_list = raw_d if isinstance(raw_d, list) else (raw_d.get("results", []) if isinstance(raw_d, dict) else [])
+                        for item in r_list:
+                            if isinstance(item, dict) and item.get("conv_id") is not None:
+                                critic_res_by_cid[int(item["conv_id"])] = item.get("replies", []) or []
+
+        rewritten_count = 0
+        for cv in convs:
+            cid = cv["id"]
+            info = candidates_by_cid[cid]
+            if not info["modified_slots"]:
+                continue
+
+            c_evals = critic_res_by_cid.get(cid, [])
+            c_eval_map: Dict[int, Dict[str, Any]] = {}
+            for pos, ev in enumerate(c_evals):
+                if isinstance(ev, dict):
+                    e_idx = ev.get("reply_index")
+                    slot_e = (int(e_idx) - 1) if (e_idx is not None and 1 <= int(e_idx) <= 3) else pos
+                    if 0 <= slot_e < 3:
+                        c_eval_map[slot_e] = ev
+            curr_texts = info["curr_texts"]
+            curr_intents = info["curr_intents"]
+            prev_texts = info["prev_texts"]
+            prev_intents = info["prev_intents"]
+
+            # Revert any modified slot rejected by the brutal semantic critic
+            for slot_i in list(info["modified_slots"]):
+                rep_eval = c_eval_map.get(slot_i)
+                if rep_eval and (rep_eval.get("failed_rules") or rep_eval.get("passed_ai") is False):
+                    sem_fails = [f for f in (rep_eval.get("failed_rules") or []) if isinstance(f, dict) and f.get("rule_id") in (1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13)]
+                    if sem_fails or rep_eval.get("passed_ai") is False:
+                        curr_texts[slot_i] = prev_texts[slot_i]
+                        curr_intents[slot_i] = prev_intents[slot_i]
+                        info["modified_slots"].discard(slot_i)
+
+            if info["modified_slots"]:
+                critic_verified = (cid in critic_res_by_cid) and (len(c_eval_map) > 0)
+                rewritten_count += len(info["modified_slots"])
+                r_rows = cv["replies"]
+                with get_db() as conn:
+                    cursor = conn.cursor()
+                    for slot_i, r_row in enumerate(r_rows):
+                        nt = curr_texts[slot_i]
+                        ni = curr_intents[slot_i]
+                        wc = count_words(nt)
+                        is_mod = (nt != r_row["original_reply_text"]) or (ni != r_row["original_intent"])
+                        cursor.execute(
+                            """
+                            UPDATE replies
+                            SET current_reply_text = ?, current_intent = ?, word_count = ?,
+                                is_modified = ?, suggested_reply_text = ?, suggested_intent = ?,
+                                suggestion_reason = ?, status = 'valid'
+                            WHERE id = ?
+                            """,
+                            (nt, ni, wc, 1 if is_mod else 0, nt, ni, "Contextually balanced & verified across all 9 intents.", r_row["id"])
+                        )
+                    cursor.execute(
+                        "UPDATE conversations SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        ("approved" if critic_verified else "pending", cid)
+                    )
+
+                _run_validation_logic(cid, include_ai=False)
+                with get_db() as conn:
+                    cursor = conn.cursor()
+                    if critic_verified:
+                        cursor.execute("SELECT id, reply_index FROM replies WHERE conversation_id = ? ORDER BY reply_index ASC", (cid,))
+                        for rr in cursor.fetchall():
+                            for ai_rid in (1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13):
+                                cursor.execute(
+                                    """
+                                    INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
+                                    VALUES (?, ?, ?, ?, ?, 1, 'passed', 'Verified by Gemini critic during intent balancing.', 'gemini')
+                                    """,
+                                    (cid, rr["id"], rr["reply_index"], ai_rid, RULE_NAMES[ai_rid])
+                                )
+                    else:
+                        cursor.execute(
+                            """
+                            INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
+                            VALUES (?, NULL, NULL, 1, 'AI Evaluation Pending', 1, 'warning', 'Gemini critic unavailable during balancing; only deterministic checks ran.', 'gemini')
+                            """,
+                            (cid,)
+                        )
+
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO audit_logs (conversation_id, action, details) VALUES (NULL, 'approved', ?)",
+                (f"Contextually balanced 9 intents across {total} conversations ({rewritten_count} slots naturally updated).",)
+            )
+
+        with JOBS_LOCK:
+            JOBS[job_id]["fixes_applied"] = rewritten_count
+            JOBS[job_id]["processed"] = total
+            JOBS[job_id]["status"] = "completed"
+    except Exception as e:
+        logger.exception("Balance intents job failed")
+        with JOBS_LOCK:
+            JOBS[job_id]["status"] = "failed"
+            JOBS[job_id]["error"] = str(e)
+
+
+@app.post("/api/balance-intents")
+def start_balance_intents():
+    """
+    Rebalances all 9 intent categories evenly across the active dataset while keeping 3 unique
+    intents per conversation and generating context-specific 3-4 word replies.
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+        dataset_id = get_active_dataset_id(cursor)
+        model = get_active_model(cursor)
+        cursor.execute("SELECT COUNT(*) as c FROM conversations WHERE dataset_id = ?", (dataset_id,))
+        total = cursor.fetchone()["c"]
+
+    job = _register_dataset_job(dataset_id, {
+        "auto_apply": True,
+        "job_type": "balance",
+        "status": "starting",
+        "processed": 0,
+        "total": total,
+        "issues_detected": 0,
+        "fixes_generated": 0,
+        "fixes_applied": 0,
+        "error": None
+    })
+
+    t = threading.Thread(target=_execute_balance_intents_job, args=(job["job_id"], dataset_id, model), daemon=True)
+    t.start()
+    return job
 
 
 @app.post("/api/solve-all")
@@ -1026,20 +1533,17 @@ def solve_all_records_sync():
         dataset_id = get_active_dataset_id(cursor)
         model = get_active_model(cursor)
 
-    job_id = uuid.uuid4().hex[:12]
-    with JOBS_LOCK:
-        JOBS[job_id] = {
-            "job_id": job_id,
-            "dataset_id": dataset_id,
-            "auto_apply": True,
-            "status": "starting",
-            "processed": 0,
-            "total": 0,
-            "issues_detected": 0,
-            "fixes_generated": 0,
-            "fixes_applied": 0,
-            "error": None
-        }
+    job = _register_dataset_job(dataset_id, {
+        "auto_apply": True,
+        "status": "starting",
+        "processed": 0,
+        "total": 0,
+        "issues_detected": 0,
+        "fixes_generated": 0,
+        "fixes_applied": 0,
+        "error": None
+    })
+    job_id = job["job_id"]
     _execute_brutal_audit_job(job_id, dataset_id, True, model)
     res = JOBS[job_id]
     if res["status"] == "failed":
@@ -1065,27 +1569,88 @@ def apply_cached_suggestions(conv_id: int):
         if not r_rows:
             raise HTTPException(status_code=404, detail="Conversation not found")
 
-        for r in r_rows:
+        applied_indices = set()
+        planned_texts = [r["current_reply_text"] for r in r_rows]
+        planned_intents = [r["current_intent"] for r in r_rows]
+        for idx, r in enumerate(r_rows):
             if r["status"] != "valid" and r["suggested_reply_text"] and r["suggested_intent"]:
-                new_t = r["suggested_reply_text"]
-                new_i = r["suggested_intent"]
-                wc = count_words(new_t)
-                is_mod = (new_t != r["original_reply_text"]) or (new_i != r["original_intent"])
-                cursor.execute(
-                    """
-                    UPDATE replies
-                    SET current_reply_text = ?, current_intent = ?, word_count = ?, is_modified = ?, status = 'valid'
-                    WHERE id = ?
-                    """,
-                    (new_t, new_i, wc, 1 if is_mod else 0, r["id"])
-                )
-        cursor.execute("UPDATE conversations SET status = 'approved', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (conv_id,))
+                planned_texts[idx] = r["suggested_reply_text"]
+                planned_intents[idx] = r["suggested_intent"]
+                applied_indices.add(idx)
+
+        # Ensure resulting 3 intents maintain strict Rule 6 uniqueness
+        u_ok, _ = check_intent_uniqueness(planned_intents)
+        if not u_ok:
+            seen_intents = set()
+            for idx in range(len(planned_intents)):
+                ci = planned_intents[idx].strip().rstrip('.').strip()
+                if ci.lower() in seen_intents or ci.lower() not in [a.lower() for a in ALLOWED_INTENTS]:
+                    for avail in ALLOWED_INTENTS:
+                        if avail.lower() not in seen_intents:
+                            planned_intents[idx] = avail
+                            break
+                seen_intents.add(planned_intents[idx].lower())
+
+        # Preserve prior Gemini rows for untouched valid replies before deterministic re-validation
+        untouched_valid_ids = [r_rows[i]["id"] for i in range(len(r_rows)) if i not in applied_indices and r_rows[i]["status"] == "valid"]
+        preserved_ai_rows = []
+        if untouched_valid_ids:
+            placeholders = ",".join("?" for _ in untouched_valid_ids)
+            cursor.execute(
+                f"SELECT * FROM validation_results WHERE reply_id IN ({placeholders}) AND evaluated_by = 'gemini'",
+                untouched_valid_ids
+            )
+            preserved_ai_rows = [dict(x) for x in cursor.fetchall()]
+
+        all_slots_valid = True
+        for idx, r in enumerate(r_rows):
+            new_t = planned_texts[idx]
+            new_i = planned_intents[idx]
+            wc = count_words(new_t)
+            other_intents = [planned_intents[j] for j in range(len(planned_intents)) if j != idx]
+            ok, _, _ = verify_candidate_strict(new_t, new_i, other_intents)
+            rep_status = "valid" if ok else "invalid"
+            if not ok:
+                all_slots_valid = False
+            is_mod = (new_t != r["original_reply_text"]) or (new_i != r["original_intent"])
+            cursor.execute(
+                """
+                UPDATE replies
+                SET current_reply_text = ?, current_intent = ?, word_count = ?, is_modified = ?, status = ?
+                WHERE id = ?
+                """,
+                (new_t, new_i, wc, 1 if is_mod else 0, rep_status, r["id"])
+            )
+
+        conv_status = "approved" if all_slots_valid else "invalid"
+        cursor.execute("UPDATE conversations SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (conv_status, conv_id))
         cursor.execute(
-            "INSERT INTO audit_logs (conversation_id, action, details) VALUES (?, 'approved', 'Applied verified AI suggestions from Sheet View.')",
-            (conv_id,)
+            "INSERT INTO audit_logs (conversation_id, action, details) VALUES (?, ?, ?)",
+            (conv_id, "approved" if all_slots_valid else "validation", "Applied verified AI suggestions from Sheet View.")
         )
 
     _run_validation_logic(conv_id, include_ai=False)
+    with get_db() as conn:
+        cursor = conn.cursor()
+        for pr in preserved_ai_rows:
+            cursor.execute(
+                """
+                INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (conv_id, pr["reply_id"], pr["reply_index"], pr["rule_id"], pr["rule_name"], pr["passed"], pr["status"], pr["details"], pr["evaluated_by"])
+            )
+        for idx in applied_indices:
+            r = r_rows[idx]
+            if planned_intents[idx] == r["suggested_intent"] and verify_candidate_strict(planned_texts[idx], planned_intents[idx], [planned_intents[j] for j in range(len(planned_intents)) if j != idx])[0]:
+                for ai_rid in (1, 2, 3, 5, 9, 10, 12, 13):
+                    cursor.execute(
+                        """
+                        INSERT INTO validation_results (conversation_id, reply_id, reply_index, rule_id, rule_name, passed, status, details, evaluated_by)
+                        VALUES (?, ?, ?, ?, ?, 1, 'passed', 'Verified cached AI suggestion.', 'gemini')
+                        """,
+                        (conv_id, r["id"], r["reply_index"], ai_rid, RULE_NAMES[ai_rid])
+                    )
     return get_conversation_detail(conv_id)
 
 
@@ -1149,6 +1714,7 @@ def list_conversations(
                     "is_modified": bool(r["is_modified"]),
                     "suggested_reply_text": r["suggested_reply_text"],
                     "suggested_intent": r["suggested_intent"],
+                    "suggestion_reason": r["suggestion_reason"],
                     "status": r["status"],
                     "word_count": r["word_count"],
                     "validation_results": [dict(v) for v in vr_rows]
@@ -1208,6 +1774,7 @@ def get_conversation_detail(conv_id: int):
                 "is_modified": bool(r["is_modified"]),
                 "suggested_reply_text": r["suggested_reply_text"],
                 "suggested_intent": r["suggested_intent"],
+                "suggestion_reason": r["suggestion_reason"],
                 "status": r["status"],
                 "word_count": r["word_count"],
                 "validation_results": [dict(v) for v in vr_rows]
@@ -1391,8 +1958,10 @@ def batch_validate_conversations(limit: int = Query(10, ge=1, le=500)):
             )
             ids = [row["id"] for row in cursor.fetchall()]
 
-    for cid in ids:
-        _run_validation_logic(cid, include_ai=True)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(_run_validation_logic, cid, True) for cid in ids]
+        for fut in as_completed(futures):
+            fut.result()
 
     return {"success": True, "validated_count": len(ids)}
 
@@ -1416,15 +1985,27 @@ def generate_improved_replies(conv_id: int):
         model = get_active_model(cursor)
 
     chat = conv["original_chat"]
-    all_intents = [r["current_intent"] for r in replies]
+    # Pre-allocate 3 unique valid target intents before spawning threads so duplicate/invalid slots never collide
+    planned_targets = []
+    seen_targets = set()
+    for r in replies:
+        raw_i = str(r["current_intent"] or "").strip().rstrip('.').strip()
+        canon_i = CANONICAL_INTENT_MAP.get(raw_i.lower())
+        if canon_i and canon_i.lower() not in seen_targets:
+            chosen = canon_i
+        else:
+            chosen = next((a for a in ALLOWED_INTENTS if a.lower() not in seen_targets), ALLOWED_INTENTS[0])
+        planned_targets.append(chosen)
+        seen_targets.add(chosen.lower())
+
     suggestions = []
 
     # Run all 3 reply generations concurrently for fast response!
     def _gen_one(idx, r):
         rid = r["id"]
         fails = fails_by_reply.get(rid, [])
-        target_intent = r["current_intent"]
-        other_intents = [all_intents[i] for i in range(len(all_intents)) if i != idx]
+        target_intent = planned_targets[idx]
+        other_intents = [planned_targets[i] for i in range(len(planned_targets)) if i != idx]
         res = generate_and_verify_alternative(
             chat=chat,
             target_intent=target_intent,
@@ -1441,11 +2022,18 @@ def generate_improved_replies(conv_id: int):
             idx, rid, res = fut.result()
             results_map[idx] = (rid, res)
 
+    seen_sugg_texts = []
     for idx in range(len(replies)):
         rid, res = results_map[idx]
         sugg_text = res.get("suggested_reply")
-        sugg_intent = res.get("suggested_intent")
-        wc = res.get("word_count", 3)
+        sugg_intent = planned_targets[idx]
+        other_intents = [planned_targets[i] for i in range(len(planned_targets)) if i != idx]
+        if any(sugg_text and sugg_text.strip().lower() == prev.strip().lower() for prev in seen_sugg_texts):
+            fb = _create_template_fallback(sugg_intent, other_intents, avoid_replies=seen_sugg_texts)
+            sugg_text = fb["suggested_reply"]
+        if sugg_text:
+            seen_sugg_texts.append(sugg_text)
+        wc = count_words(sugg_text or "")
         suggestions.append({
             "rid": rid,
             "reply_index": idx + 1,
@@ -1565,10 +2153,6 @@ def export_dataset():
         if not ds:
             raise HTTPException(status_code=404, detail="Active dataset not found.")
 
-        source_path = ds["source_file_path"] if (ds["source_file_path"] and os.path.exists(ds["source_file_path"])) else SAMPLE_FILE_PATH
-        if not os.path.exists(source_path):
-            raise HTTPException(status_code=404, detail="Source Excel template not found.")
-
         sheet_name = ds["sheet_name"]
         base_name = os.path.splitext(ds["filename"])[0]
 
@@ -1583,6 +2167,8 @@ def export_dataset():
 
             corrected_data.append({
                 "row_index": crow["row_index"],
+                "original_id": crow["original_id"],
+                "original_chat": crow["original_chat"],
                 "replies": [r["current_reply_text"] for r in r_rows],
                 "intents": [r["current_intent"] for r in r_rows],
                 "valid": "Valid" if crow["status"] in ("valid", "approved") else "Needs Review"
@@ -1591,10 +2177,18 @@ def export_dataset():
     export_dir = tempfile.mkdtemp()
     out_filename = f"{base_name}_Validated_Export.xlsx"
     export_file = os.path.join(export_dir, out_filename)
-    export_corrected_workbook(source_path, export_file, corrected_data, sheet_name=sheet_name)
+
+    src_path = ds["source_file_path"]
+    if src_path and os.path.exists(src_path):
+        export_corrected_workbook(src_path, export_file, corrected_data, sheet_name=sheet_name)
+    elif not src_path and ds["filename"] == "Learning_to_Swim10.xlsx" and os.path.exists(SAMPLE_FILE_PATH):
+        export_corrected_workbook(SAMPLE_FILE_PATH, export_file, corrected_data, sheet_name=sheet_name)
+    else:
+        build_clean_workbook(export_file, corrected_data, sheet_name=sheet_name)
 
     return FileResponse(
         export_file,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        filename=out_filename
+        filename=out_filename,
+        background=BackgroundTask(shutil.rmtree, export_dir, True)
     )

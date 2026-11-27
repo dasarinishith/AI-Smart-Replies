@@ -128,7 +128,9 @@ export default function DatasetOverview({ onSelectConversation, setCurrentPage, 
                       borderRadius: '6px',
                       border: '1px solid #f1f5f9'
                     }}>
-                      {conv.original_chat.slice(0, 180)}...
+                      {conv.original_chat
+                        ? (conv.original_chat.length > 180 ? `${conv.original_chat.slice(0, 180)}...` : conv.original_chat)
+                        : ''}
                     </div>
                   </td>
                   <td>

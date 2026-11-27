@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   ChevronLeft, 
   ChevronRight, 
@@ -12,6 +12,7 @@ import {
   ShieldCheck, 
   RefreshCw
 } from 'lucide-react';
+import { parseJsonSafe } from '../utils/api';
 
 const ALLOWED_INTENTS = [
   "Agreement",
@@ -41,6 +42,7 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
   const [intent3, setIntent3] = useState('Question');
 
   const [aiSuggestions, setAiSuggestions] = useState(null);
+  const nextTimerRef = useRef(null);
 
   const fetchNavIndex = async () => {
     try {
@@ -67,7 +69,7 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
     setAiSuggestions(null);
     try {
       const res = await fetch(`/api/conversations/${id}`);
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || 'Could not load conversation');
       setConv(data);
 
@@ -99,9 +101,19 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
   };
 
   useEffect(() => {
+    if (nextTimerRef.current) {
+      clearTimeout(nextTimerRef.current);
+      nextTimerRef.current = null;
+    }
     if (activeConvId) {
       fetchConversation(activeConvId);
     }
+    return () => {
+      if (nextTimerRef.current) {
+        clearTimeout(nextTimerRef.current);
+        nextTimerRef.current = null;
+      }
+    };
   }, [activeConvId]);
 
   const countTokens = (text) => {
@@ -127,7 +139,7 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || 'Save failed');
 
       setConv(data);
@@ -140,7 +152,9 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
       });
 
       if (markApproved) {
-        setTimeout(() => {
+        if (nextTimerRef.current) clearTimeout(nextTimerRef.current);
+        nextTimerRef.current = setTimeout(() => {
+          nextTimerRef.current = null;
           handleNext();
         }, 800);
       }
@@ -158,7 +172,7 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
       const res = await fetch(`/api/conversations/${conv.id}/generate-replies`, {
         method: 'POST'
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || 'AI generation failed');
 
       setAiSuggestions(data.suggestions);
@@ -211,7 +225,7 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
     } else {
       const wrapped = navItems.find(n => targetStatuses.includes(n.status));
       if (wrapped) setActiveConvId(wrapped.id);
-      else alert('No matching conversations found!');
+      else setNotification({ type: 'error', text: 'No matching conversations found.' });
     }
   };
 
@@ -437,7 +451,7 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
 
                   <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                     <span className={`badge ${wcValid ? 'badge-success' : 'badge-error'}`} style={{ fontFamily: 'JetBrains Mono, monospace' }}>
-                      {wc} words {wc === 3 ? '(Ideal)' : wc === 4 ? '(Acceptable)' : '(Invalid)'}
+                      {wc} {wc === 1 ? 'word' : 'words'} {wcValid ? '(Valid: 3–4 words)' : '(Invalid)'}
                     </span>
                     <span className={`badge ${punctValid ? 'badge-success' : 'badge-error'}`}>
                       {punctValid ? 'Punctuation: OK' : isQuestion ? 'Must end with ?' : 'Must end with .'}

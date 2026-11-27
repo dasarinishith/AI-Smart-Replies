@@ -165,7 +165,7 @@ def test_10_excel_export_preserves_original_conversations_and_record_order(tmp_p
     for r in records:
         export_data.append({
             "row_index": r["row_index"],
-            "replies": ["1.Yes, that helps.", "2.No, that's not.", "3.What do you?"],
+            "replies": ["Yes, that helps.", "No, that won't.", "What do you mean?"],
             "intents": ["Agreement", "Rejection", "Question"],
             "valid": "Valid"
         })
@@ -257,3 +257,336 @@ def test_13_brutal_validator_catches_typos_cues_and_window_repetition():
     ok_cand, reasons, _ = verify_candidate_strict("Yes sure.", "Agreement", ["Agreement"])
     assert ok_cand is False
     assert len(reasons) >= 2
+
+
+def test_14_filler_word_and_telegraphic_grammar_checks():
+    """Verify overused filler words ('honestly'/'truly') and ungrammatical 3-word phrases are rejected."""
+    from validator import check_redundancy_deterministic
+    # Overused filler words
+    ok_f1, msg_f1 = check_redundancy_deterministic("Not sure, honestly.")
+    assert ok_f1 is False and "honestly" in msg_f1.lower()
+    ok_f2, msg_f2 = check_redundancy_deterministic("That's impressive, truly.")
+    assert ok_f2 is False and "truly" in msg_f2.lower()
+
+    # Ungrammatical clipped 3-word phrases that should be 4 words
+    for bad in [
+        "Don't call silly.",
+        "That is plan.",
+        "No, trust coach.",
+        "Thanks for advice.",
+        "No, wait later.",
+        "No, deadlines stress.",
+        "No, splashes fine.",
+        "Warm up first, then.",
+    ]:
+        ok_g, _ = check_grammar_deterministic(bad)
+        assert ok_g is False, f"Expected telegraphic grammar rejection for: {bad}"
+
+    # Complete grammatical 4-word fixes must pass!
+    for good in [
+        "Don't call it silly.",
+        "That's a good plan.",
+        "No, trust your coach.",
+        "Thanks for the advice.",
+        "No, wait until later.",
+        "No, deadlines cause stress.",
+        "No, splashing is fine.",
+        "Always warm up first.",
+    ]:
+        ok_g, msg_g = check_grammar_deterministic(good)
+        assert ok_g is True, f"Expected pass for '{good}', got: {msg_g}"
+
+
+def test_15_balanced_intent_distribution():
+    """Verify compute_balanced_intent_plan evenly balances all 9 intents without breaking 3-unique-intents rule."""
+    import collections
+    from reply_generator import compute_balanced_intent_plan
+    sample_convs = []
+    for idx in range(18):
+        sample_convs.append({
+            "id": idx + 1,
+            "original_chat": f"A: Sample swimming conversation {idx}?\nB: My arm hurts a little.",
+            "replies": [
+                {"current_intent": "Agreement"},
+                {"current_intent": "Rejection"},
+                {"current_intent": "Suggestion"}
+            ]
+        })
+    plan = compute_balanced_intent_plan(sample_convs)
+    counts = collections.Counter()
+    for cv in sample_convs:
+        cid = cv["id"]
+        ints = [r["current_intent"] for r in cv["replies"]]
+        for r_idx, new_i in plan.get(cid, {}).items():
+            ints[r_idx - 1] = new_i
+        assert len(set(ints)) == 3
+        for x in ints:
+            counts[x] += 1
+    assert len(counts) == 9
+    # 18 * 3 = 54 replies / 9 intents = exactly 6 of each!
+    for intent in ALLOWED_INTENTS:
+        assert counts[intent] == 6
+
+
+def test_16_fallback_templates_and_grammar_fixes():
+    """Verify every fallback template, question 'No ' handling, None guard, and grammar messages."""
+    from reply_generator import _create_template_fallback
+    from validator import TELEGRAPHIC_GRAMMAR_PATTERNS, check_redundancy_deterministic
+
+    # Every fallback candidate across all 9 intents must pass strict 3-4 word & punctuation validation
+    for intent in ALLOWED_INTENTS:
+        avoid = []
+        other = [i for i in ALLOWED_INTENTS if i != intent][:2]
+        for _ in range(5):
+            fb = _create_template_fallback(intent, other, avoid_replies=avoid)
+            rep = fb["suggested_reply"]
+            ok, reasons, wc = verify_candidate_strict(rep, intent, other)
+            assert ok is True, f"Fallback '{rep}' for '{intent}' failed: {reasons}"
+            assert wc in (3, 4)
+            avoid.append(rep)
+
+    # Valid question starting with "No " must not be rejected
+    ok_q, msg_q = check_intent_cue_mismatch("No one showed up?", "Question")
+    assert ok_q is True, msg_q
+
+    # Null safety on check_redundancy_deterministic
+    ok_none, _ = check_redundancy_deterministic(None)
+    assert ok_none is True
+
+    # Singular 'word' formatting and leading quoted lowercase check
+    ok_1w, msg_1w, wc_1 = check_word_count("Wait.")
+    assert ok_1w is False and wc_1 == 1 and "1 word)" in msg_1w
+    ok_quote, _ = check_grammar_deterministic('"hello there today."')
+    assert ok_quote is False
+
+    # No rule guidance suggests 5-word replies
+    for _, guidance in TELEGRAPHIC_GRAMMAR_PATTERNS:
+        assert "4-5 words" not in guidance
+
+
+def test_17_universal_excel_layouts_and_safety(tmp_path):
+    """Verify title rows, split columns, 3-col headerless, col-5 notes preservation, merged cells, Chartsheets, and .xls errors."""
+    from excel_processor import build_clean_workbook
+
+    # 1. Title row above headers
+    p1 = str(tmp_path / "title_above.xlsx")
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Data"
+    ws.append(["Client Smart Replies Batch 2"])
+    ws.append(["ID", "Chat", "Response", "Intent"])
+    ws.append(["1", "A: Hi\nB: Help me?", "1.Yes, I can.\n2.No, not today.\n3.What happened?", "1.Agreement\n2.Rejection\n3.Question"])
+    wb.save(p1)
+    recs1, meta1 = load_sheet_records(p1, "Data")
+    assert meta1["has_header"] is True
+    assert len(recs1) == 1
+    assert recs1[0]["original_chat"] == "A: Hi\nB: Help me?"
+
+    # 2. Split Reply 1..3 and Intent 1..3 columns + export back to split columns
+    p2 = str(tmp_path / "split_cols.xlsx")
+    wb2 = openpyxl.Workbook(); ws2 = wb2.active
+    ws2.append(["Conversation", "Reply 1", "Reply 2", "Reply 3", "Intent 1", "Intent 2", "Intent 3"])
+    ws2.append(["A: Coffee?\nB: Please!", "Yes, coming now.", "No, maybe later.", "What size cup?", "Agreement", "Rejection", "Question"])
+    wb2.save(p2)
+    recs2, meta2 = load_sheet_records(p2)
+    assert meta2["has_header"] is True
+    assert recs2[0]["replies"] == ["Yes, coming now.", "No, maybe later.", "What size cup?"]
+    assert recs2[0]["intents"] == ["Agreement", "Rejection", "Question"]
+    out2 = str(tmp_path / "split_out.xlsx")
+    export_corrected_workbook(p2, out2, [{
+        "row_index": recs2[0]["row_index"],
+        "replies": ["Sure, on it.", "No, skip coffee.", "Which size please?"],
+        "intents": ["Agreement", "Rejection", "Question"],
+        "valid": "Valid"
+    }])
+    wb2_out = openpyxl.load_workbook(out2)
+    assert wb2_out.active.cell(2, 2).value == "Sure, on it."
+    assert wb2_out.active.cell(2, 7).value == "Question"
+    assert wb2_out.active.cell(2, 8).value == "Valid"
+
+    # 3. Headerless 3-column sheet with single-line chat
+    p3 = str(tmp_path / "headerless_3col.xlsx")
+    wb3 = openpyxl.Workbook(); ws3 = wb3.active
+    ws3.append(["Can you send the report?", "1.Yes, sending now.\n2.No, tomorrow morning.\n3.Which format?", "1.Agreement\n2.Rejection\n3.Question"])
+    wb3.save(p3)
+    recs3, _ = load_sheet_records(p3)
+    assert recs3[0]["original_chat"] == "Can you send the report?"
+    assert recs3[0]["replies"] == ["Yes, sending now.", "No, tomorrow morning.", "Which format?"]
+
+    # 4. Headerless 5-column sheet where column 5 holds unrelated notes -> preserved on export
+    p4 = str(tmp_path / "notes_col5.xlsx")
+    wb4 = openpyxl.Workbook(); ws4 = wb4.active
+    ws4.append(["1", "A: Hi\nB: Ok?", "1.Yes, sounds good.\n2.No, not today.\n3.What time?", "1.Agreement\n2.Rejection\n3.Question", "Reviewer Notes"])
+    wb4.save(p4)
+    out4 = str(tmp_path / "notes_out.xlsx")
+    export_corrected_workbook(p4, out4, [{"row_index": 1, "replies": ["Yes, sounds good.", "No, not today.", "What time?"], "intents": ["Agreement", "Rejection", "Question"], "valid": "Valid"}])
+    wb4_out = openpyxl.load_workbook(out4)
+    assert wb4_out.active.cell(1, 5).value == "Reviewer Notes"
+    assert wb4_out.active.cell(1, 6).value == "Valid"
+
+    # 5. Merged cell target on row 3 + Chartsheet with chart skipped cleanly
+    from openpyxl.chart import BarChart, Reference
+    p5 = str(tmp_path / "merged_and_chart.xlsx")
+    wb5 = openpyxl.Workbook(); ws5 = wb5.active
+    ws5.append(["ID", "Chat", "Response", "Intent", "Valid"])
+    ws5.append(["1", "A: Hi\nB: Fine.", "1.Yes, okay.\n2.No, wait.\n3.Why ask?", "1.Agreement\n2.Rejection\n3.Question", ""])
+    ws5.append(["2", "A: Bye\nB: See ya.", "1.Sure, see you.\n2.No, stay longer.\n3.When next?", "1.Agreement\n2.Rejection\n3.Question", ""])
+    ws5.merge_cells("E2:E3")
+    cs5 = wb5.create_chartsheet("SummaryChart")
+    chart = BarChart()
+    chart.add_data(Reference(ws5, min_col=1, min_row=2, max_row=3))
+    cs5.add_chart(chart)
+    wb5.save(p5)
+    info5 = inspect_workbook(p5)
+    assert all(s["sheet_name"] != "SummaryChart" for s in info5["sheets"])
+    out5 = str(tmp_path / "merged_out.xlsx")
+    export_corrected_workbook(p5, out5, [
+        {"row_index": 2, "replies": ["Yes, that helps.", "No, wait here.", "Why ask now?"], "intents": ["Agreement", "Rejection", "Question"], "valid": "Valid"},
+        {"row_index": 3, "replies": ["Sure, see you.", "No, stay longer.", "When is next?"], "intents": ["Agreement", "Rejection", "Question"], "valid": "Valid"},
+    ])
+    wb5_out = openpyxl.load_workbook(out5)
+    assert wb5_out.active.cell(3, 5).value == "Valid"
+
+    # 6. Legacy .xls binary raises clear ValueError + build_clean_workbook works
+    p_xls = str(tmp_path / "legacy.xls")
+    with open(p_xls, "wb") as f:
+        f.write(b"not a zip")
+    with pytest.raises(ValueError, match="legacy .xls"):
+        inspect_workbook(p_xls)
+
+    p_clean = str(tmp_path / "clean_rebuild.xlsx")
+    build_clean_workbook(p_clean, [{"original_id": "10", "original_chat": "A: Hi\nB: Ready?", "replies": ["Yes, I am.", "No, later please.", "When to start?"], "intents": ["Agreement", "Rejection", "Question"], "valid": "Valid"}], sheet_name="CleanSheet")
+    wb_clean = openpyxl.load_workbook(p_clean)
+    assert wb_clean["CleanSheet"].cell(2, 2).value == "A: Hi\nB: Ready?"
+
+
+def test_18_universal_validator_edge_cases():
+    """Verify lowercase pronoun 'I', mixed question punctuation, intent swaps, and .xls endpoint rejection."""
+    from fastapi import HTTPException
+    from reply_generator import smart_local_repair
+    from main import _validate_excel_filename
+
+    ok_i1, _ = check_grammar_deterministic("Yes, i agree now.")
+    ok_i2, _ = check_grammar_deterministic("Yes, i'm coming now.")
+    assert ok_i1 is False and ok_i2 is False
+
+    rep_i = smart_local_repair("Yes, i'm coming now.", "Agreement")
+    assert rep_i and rep_i["suggested_reply"] == "Yes, I'm coming now."
+
+    ok_p, _ = check_punctuation("What time..?", "Question")
+    assert ok_p is False
+
+    ok_swap1, _ = check_intent_cue_mismatch("Thanks for helping.", "Apology")
+    ok_swap2, _ = check_intent_cue_mismatch("Sorry about that.", "Gratitude")
+    assert ok_swap1 is False and ok_swap2 is False
+
+    with pytest.raises(HTTPException) as exc:
+        _validate_excel_filename("old_file.xls")
+    assert exc.value.status_code == 400
+    assert "Legacy .xls" in exc.value.detail
+
+
+def test_19_production_hardening_checks(tmp_path):
+    """Verify SQLite indexes/FK pragma, Gemma JSON cleanup, split-col falsy '0', and per-dataset job lock."""
+    from fastapi import HTTPException
+    from database import get_connection, init_db
+    from gemini_service import _clean_json_text
+    from main import _register_dataset_job, JOBS, JOBS_LOCK
+
+    # 1. SQLite indexes and foreign_keys pragma
+    init_db()
+    conn = get_connection()
+    try:
+        fk = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        assert fk == 1
+        idx_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        assert {
+            "idx_conversations_dataset_row",
+            "idx_conversations_dataset_status",
+            "idx_replies_conv_idx",
+            "idx_vr_conv",
+            "idx_vr_reply",
+        }.issubset(idx_names)
+    finally:
+        conn.close()
+
+    # 2. _clean_json_text handles prose around fenced or unfenced JSON
+    assert _clean_json_text('Here is the output:\n```json\n{"a": 1}\n```\nThanks!') == '{"a": 1}'
+    assert _clean_json_text('Sure! {"results": [1, 2]} Hope this helps.') == '{"results": [1, 2]}'
+
+    # 3. Split-column numeric 0 is preserved instead of coerced to ""
+    p_zero = str(tmp_path / "split_zero.xlsx")
+    wb = openpyxl.Workbook(); ws = wb.active
+    ws.append(["Conversation", "Reply 1", "Reply 2", "Reply 3", "Intent 1", "Intent 2", "Intent 3"])
+    ws.append(["A: Count?\nB: Ready?", 0, "No, skip.", "What next?", "Agreement", "Rejection", "Question"])
+    wb.save(p_zero)
+    recs_z, _ = load_sheet_records(p_zero)
+    assert recs_z[0]["replies"][0] == "0"
+
+    # 4. Concurrent job lock returns 409 for active dataset job
+    with JOBS_LOCK:
+        backup_jobs = dict(JOBS)
+        JOBS.clear()
+    try:
+        j1 = _register_dataset_job(99999, {"status": "running"})
+        with pytest.raises(HTTPException) as exc:
+            _register_dataset_job(99999, {"status": "starting"})
+        assert exc.value.status_code == 409
+        with JOBS_LOCK:
+            JOBS[j1["job_id"]]["status"] = "completed"
+        j2 = _register_dataset_job(99999, {"status": "starting"})
+        assert j2["job_id"] != j1["job_id"]
+    finally:
+        with JOBS_LOCK:
+            JOBS.clear()
+            JOBS.update(backup_jobs)
+
+
+def test_20_final_polish_checks(tmp_path):
+    """Verify JSON decoder with trailing braces, float ID formatting, stale upload cleanup, and unique generate-replies targets."""
+    import time
+    from database import get_connection
+    from gemini_service import _clean_json_text
+    from main import _cleanup_stale_uploads, generate_improved_replies, UPLOADS_DIR
+
+    # 1. Trailing braces in prose after JSON don't break parsing
+    assert _clean_json_text('Output: {"a": 1} Note: keep {x} intact.') == '{"a": 1}'
+
+    # 2. Float integer ID in Excel loads as "1", not "1.0"
+    p_flt = str(tmp_path / "float_ids.xlsx")
+    wb = openpyxl.Workbook(); ws = wb.active
+    ws.append(["ID", "Chat", "Response", "Intent"])
+    ws.append([1.0, "A: Hi\nB: Ready?", "1.Yes, I am.\n2.No, later.\n3.What time?", "1.Agreement\n2.Rejection\n3.Question"])
+    wb.save(p_flt)
+    recs, _ = load_sheet_records(p_flt)
+    assert recs[0]["original_id"] == "1"
+
+    # 3. Stale unreferenced upload file cleanup removes old abandoned preview files
+    stale = os.path.join(UPLOADS_DIR, "_test_abandoned_preview.xlsx")
+    with open(stale, "wb") as f:
+        f.write(b"stale")
+    old_ts = time.time() - 90000
+    os.utime(stale, (old_ts, old_ts))
+    _cleanup_stale_uploads(max_age_seconds=86400)
+    assert not os.path.exists(stale)
+
+    # 4. Pre-allocated intents stay unique even if DB row starts with duplicate/invalid intents
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("INSERT INTO datasets (filename, sheet_name, total_conversations) VALUES ('_tmp.xlsx', 'Smart Replies', 1)")
+        ds_id = cur.lastrowid
+        cur.execute("INSERT INTO conversations (dataset_id, row_index, original_chat) VALUES (?, 2, 'A: Hello?\nB: Hi!')", (ds_id,))
+        conv_id = cur.lastrowid
+        for idx, intent in enumerate(["Agreement", "Agreement", "Information"], 1):
+            cur.execute(
+                "INSERT INTO replies (conversation_id, reply_index, original_reply_text, original_intent, current_reply_text, current_intent, status, word_count) VALUES (?, ?, 'Yes, sure.', ?, 'Yes, sure.', ?, 'invalid', 2)",
+                (conv_id, idx, intent, intent)
+            )
+        conn.commit()
+    try:
+        resp = generate_improved_replies(conv_id)
+        intents = [s.suggested_intent for s in resp.suggestions]
+        assert len(set(intents)) == 3
+        assert "Information" not in intents
+    finally:
+        with get_connection() as conn:
+            conn.execute("DELETE FROM datasets WHERE id = ?", (ds_id,))
+            conn.commit()

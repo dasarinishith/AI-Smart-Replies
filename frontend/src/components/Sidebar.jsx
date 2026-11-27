@@ -13,7 +13,7 @@ import {
   MessageSquare
 } from 'lucide-react';
 
-export default function Sidebar({ currentPage, setCurrentPage, stats }) {
+export default function Sidebar({ currentPage, setCurrentPage, stats, health }) {
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'excel-view', label: 'Excel Sheet View (All)', icon: FileSpreadsheet },
@@ -61,7 +61,7 @@ export default function Sidebar({ currentPage, setCurrentPage, stats }) {
           <span style={{ fontSize: '12px', fontWeight: 600 }}>100% Accuracy Mode</span>
         </div>
         <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-          Engine: <code style={{ color: 'var(--primary)', fontWeight: 600 }}>gemini-3.5-flash</code>
+          Engine: <code style={{ color: 'var(--primary)', fontWeight: 600 }}>{health?.active_model || 'gemini-3.5-flash-lite'}</code>
         </div>
       </div>
     </aside>
