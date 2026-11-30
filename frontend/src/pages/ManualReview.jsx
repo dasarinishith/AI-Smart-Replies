@@ -417,8 +417,15 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
           {repliesState.map(({ num, text, setText, intent, setIntent, orig }) => {
             const wc = countTokens(text);
             const wcValid = wc === 3 || wc === 4;
-            const isQuestion = intent.toLowerCase() === 'question';
+            const intentLower = intent.trim().toLowerCase();
+            const isQuestion = intentLower === 'question';
             const punctValid = isQuestion ? text.trim().endsWith('?') : text.trim().endsWith('.');
+            const prefixValid =
+              intentLower === 'rejection'
+                ? text.trim().startsWith('No,')
+                : intentLower === 'request'
+                  ? /^Please\s+\S/.test(text.trim())
+                  : true;
             const suggestion = aiSuggestions?.find(s => s.reply_index === num);
 
             return (
@@ -427,7 +434,7 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
                 className="card" 
                 style={{ 
                   borderLeftWidth: '5px', 
-                  borderLeftColor: wcValid && punctValid && orig?.status !== 'invalid' ? 'var(--success)' : 'var(--error)' 
+                  borderLeftColor: wcValid && punctValid && prefixValid && orig?.status !== 'invalid' ? 'var(--success)' : 'var(--error)' 
                 }}
               >
                 <div className="card-header" style={{ marginBottom: '12px' }}>
@@ -456,12 +463,24 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
                     <span className={`badge ${punctValid ? 'badge-success' : 'badge-error'}`}>
                       {punctValid ? 'Punctuation: OK' : isQuestion ? 'Must end with ?' : 'Must end with .'}
                     </span>
+                    {intentLower === 'rejection' && (
+                      <span className={`badge ${prefixValid ? 'badge-success' : 'badge-error'}`}>
+                        {prefixValid ? 'Starts with No,: OK' : 'Must start with No,'}
+                      </span>
+                    )}
+                    {intentLower === 'request' && (
+                      <span className={`badge ${prefixValid ? 'badge-success' : 'badge-error'}`}>
+                        {prefixValid ? 'Starts with Please: OK' : 'Must start with Please'}
+                      </span>
+                    )}
                   </div>
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 220px', gap: '14px', marginBottom: '12px' }}>
                   <div>
-                    <label className="form-label">Reply Text (3–4 words strictly, end with {isQuestion ? '?' : '.'}):</label>
+                    <label className="form-label">
+                      Reply Text (3–4 words{intentLower === 'rejection' ? ', start with "No,"' : intentLower === 'request' ? ', start with "Please "' : intentLower === 'agreement' ? ', prefer "Yes,"' : ''}, end with {isQuestion ? '?' : '.'}):
+                    </label>
                     <input
                       type="text"
                       className="form-input"
@@ -470,7 +489,7 @@ export default function ManualReview({ activeConvId, setActiveConvId, onRefreshS
                       style={{ 
                         width: '100%', 
                         fontWeight: 600, 
-                        borderColor: wcValid && punctValid ? 'var(--border)' : 'var(--error)' 
+                        borderColor: wcValid && punctValid && prefixValid ? 'var(--border)' : 'var(--error)' 
                       }}
                     />
                   </div>

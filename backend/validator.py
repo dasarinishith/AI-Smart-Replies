@@ -193,8 +193,14 @@ def check_intent_cue_mismatch(text: str, intent: str) -> Tuple[bool, str]:
         return False, f"Failed: Reply '{t}' expresses Apology, not Gratitude."
     if i_lower == "agreement" and t_lower.startswith(("no,", "sorry,", "i disagree")):
         return False, f"Failed: Reply '{t}' uses negative phrasing for 'Agreement'."
-    if i_lower == "rejection" and t_lower.startswith(("yes,", "sure,", "i agree")):
-        return False, f"Failed: Reply '{t}' uses affirmative phrasing for 'Rejection'."
+    if i_lower == "rejection" and not t.startswith("No,"):
+        return False, f"Failed: Rejection reply '{t}' must start with 'No,' (e.g. \"No, I'll manage myself.\")."
+    if i_lower == "request" and not re.match(r'^Please\s+\S', t):
+        return False, f"Failed: Request reply '{t}' must start with 'Please ' (e.g. 'Please hold it steady.')."
+    if i_lower == "suggestion" and re.match(r'^Please\s+\S', t):
+        return False, f"Failed: Suggestion reply '{t}' cannot start with 'Please ' (reserved for Request); propose action like \"Let's ...\"."
+    if i_lower == "uncertain" and re.match(r"^(?:yes,|i\s+will\s+|i['’]ll\s+)", t_lower):
+        return False, f"Failed: Uncertain reply '{t}' expresses commitment/agreement instead of doubt or hesitation."
     return True, "Passed: No deterministic intent cue mismatch."
 
 def check_intent_uniqueness(intents: List[str]) -> Tuple[bool, str]:
@@ -231,7 +237,7 @@ TELEGRAPHIC_GRAMMAR_PATTERNS = [
     (r'\bfind\s+rhythm\b', "Missing determiner: e.g. 'No, find your rhythm.' (4 words)"),
     (r'\bkeep\s+close\b', "Missing object: e.g. 'No, keep them close.' (4 words)"),
     (r'\bhow\s+small\s+steps\b', "Ungrammatical phrasing: use a natural 4-word question"),
-    (r',\s*then[\.\?!]$', "Awkward trailing ', then': rewrite naturally in 4 words"),
+    (r'(?:\bfirst,?\s+|,\s*)then[\.\?!]$', "Awkward trailing ', then': rewrite naturally in 4 words"),
     (r',\s*true[\.\?!]$', "Awkward trailing ', true': rewrite naturally in 4 words"),
     (r'\bdecide\s+one\b', "Ungrammatical 'decide one': use 'Yes, let's pick one.' (4 words)"),
     (r'\bdepends\s+on\s+mood\b', "Missing determiner: use 'Maybe, I'll decide later.' (4 words)"),
@@ -241,7 +247,36 @@ TELEGRAPHIC_GRAMMAR_PATTERNS = [
     (r'^no,\s*one\s+more[\.\?!]$', "Clipped phrasing: use 'No, try one more.' (4 words)"),
     (r'^sure,\s*two\s+again[\.\?!]$', "Clipped phrasing: use 'Sure, let's do two.' (4 words)"),
     (r'\btell\s+me\s+duration\b', "Missing article: use 'Tell me the duration.' (4 words) or 'How long is that?' (4 words)"),
+    (r'\bno,\s+not\s+deep\s+water\b', "Incomplete phrasing: use 'No, avoid deep water.' (4 words)"),
     (r'^sorry,\s*i\s+am\s+(unsure|not\s+sure)\b', "Mixed intent (Apology + Uncertain): keep a pure single intent!"),
+    (r'^happened\s+to\s+', "Dropped subject: use 'That happened to me.' (4 words)"),
+    (r'^depends\s+on\s+', "Dropped subject 'It': use 'It depends on stamina.' (4 words)"),
+    (r'^hard\s+to\s+(tell|say|guess)\b', "Dropped 'It is': use \"It's hard to tell.\" (4 words)"),
+    (r'^both\s+arms\s+together\?$', "Missing verb: use 'Move both arms together?' (4 words)"),
+    (r'^which\s+wall\s+first\?$', "Missing verb: use 'Which wall is closer?' (4 words)"),
+    (r'^how\s+small\s+a\s+step\?$', "Missing verb: use 'How small is safe?' (4 words)"),
+    (r'^i\s+wish\s+that\s+too[\.\?!]$', "Awkward phrasing: use 'I wish I could.' (4 words)"),
+    (r'^no,\s+(half\s+a\s+lap|alternate\s+days|one\s+more\s+lap)[\.\?!]$', "Verb-less fragment: write a complete 4-word Rejection with a verb"),
+    (r'\bbuy\s+mine[\.\?!]$', "Awkward phrasing: use \"No, I'll buy some.\" (4 words)"),
+    (r'\bno,\s+aim\s+faster[\.\?!]$', "Awkward idiom: use 'No, reduce it faster.' (4 words)"),
+    (r"\bno,\s+i['’]ve\s+tried\s+already[\.\?!]$", "Missing object: use 'No, I tried that.' (4 words)"),
+    (r'^try\s+and\s+see[\.\?!]$', "Clipped imperative fragment: write a complete 4-word sentence"),
+    (r"(?:,\s*(?:i['’]ll|i\s+will)|\bi['’]d\s+love\s+to)\s+(try|count|practise|practice|ask)[\.\?!]$", "Transitive verb missing object ('it'/'them'/'him'/'that'): use 4 complete words"),
+    (r'\bdepends\s+on\s+your\s+energy\b', "Dropped subject 'It': use 'It depends on energy.' (4 words)"),
+    (r'\bno,\s+i\s+order\s+online\b', "Future tense needed: use \"No, I'll order online.\" (4 words)"),
+    (r'\bstay\s+put\s+there\b', "Awkward phrasing 'stay put there': use 'No, stay put.' or 'No, keep this class.'"),
+    (r'\b(?:inform|ask|tell|consult|find|hire|thank)\s+(?:instructor|coach|trainer|lifeguard|doctor)\b', "Missing article/possessive ('the'/'your') before noun: use 4 complete words"),
+    (r'\bhalf\s+lap[\.\?!]?$', "Missing article 'a' before 'lap': reword into a complete 4-word phrase"),
+    (r'\bhard\s+telling\b', "Awkward phrasing 'hard telling': use \"It's hard to tell.\" (4 words)"),
+    (r'\bexplain\s+(?:how|where|when)\s+\S+[\.\?!]$', "Incomplete clause after wh-word: add a verb or use a complete 4-word sentence"),
+    (r'\bfirst\s+now[\.\?!]?$', "Redundant 'first now': use 'No, rest first.' or 'No, pause for now.'"),
+    (r'^(?:well,\s+)?i\s+do\s+not[\.\?!]$', "Orphaned auxiliary 'do not': add verb like \"Well, I don't know.\" or \"I am not sure.\""),
+    (r'^not\s+(?:decided\s+yet|sure\s+it[\'’](?:s|ll)\s+\S+)[\.\?!]$', "Dropped subject/auxiliary: use complete 4-word sentence like \"I haven't decided yet.\""),
+    (r'\bsay\s+sure\b', "Ungrammatical 'say sure': use \"I really can't say.\" (4 words)"),
+    (r'\bin\s+deep[\.\?!]$', "Missing noun after 'deep': use 'No, avoid deep water.' (4 words)"),
+    (r'\bfirst\s+then[\.\?!]$', "Awkward 'first then' without punctuation: use 'Always warm up first.' (4 words)"),
+    (r'\bno,\s+take\s+days[\.\?!]$', "Ungrammatical 'take days': use 'No, try alternate days.' (4 words)"),
+    (r'\bno,\s+swim\s+laps[\.\?!]$', "Unnatural/vague 'swim laps': use 'No, do one more.' (4 words)"),
 ]
 
 OVERUSED_FILLERS = {"honestly", "truly"}

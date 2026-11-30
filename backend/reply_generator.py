@@ -76,7 +76,7 @@ def smart_local_repair(text: str, intent: str, other_intents: List[str] = None) 
         "that sounds exhausting.": "Yes, that sounds exhausting.",
         "maybe, depends on mood.": "Maybe, I'll decide later.",
         "yes, let's decide one.": "Yes, let's pick one.",
-        "try and see.": "I'm not sure yet.",
+        "try and see.": "Maybe, I'll see later.",
         "count strokes to track.": "Try counting your strokes.",
         "both arms together?": "Move both arms together?",
         "any pain in shoulders?": "Do your shoulders hurt?",
@@ -97,10 +97,59 @@ def smart_local_repair(text: str, intent: str, other_intents: List[str] = None) 
         "no, wait later.": "No, wait till later.",
         "no, find rhythm.": "No, find your rhythm.",
         "no, keep close.": "No, keep them close.",
-        "okay, i count.": "Okay, I'll count them.",
+        "okay, i count.": "Yes, I'll count them.",
         "no, i swim.": "No, I'll keep swimming.",
         "how small steps?": "How small are they?",
         "how will i?": "How will I learn?",
+        "happened to me too.": "Yes, that happened here.",
+        "depends on your stamina.": "It depends on stamina.",
+        "hard to guess.": "It's hard to guess.",
+        "hard to tell.": "It's hard to tell.",
+        "hard to say.": "It's hard to say.",
+        "which wall first?": "Which wall is closer?",
+        "how small a step?": "How small is safe?",
+        "i wish that too.": "I wish I could.",
+        "i'd love to try.": "Yes, I'll try it.",
+        "good idea, i'll try.": "Yes, I'll try it.",
+        "good advice, i'll try.": "Yes, I'll try it.",
+        "okay, i'll try.": "Yes, I'll try it.",
+        "good point, i'll ask.": "Yes, I'll ask him.",
+        "okay, i'll count.": "Yes, I'll count them.",
+        "okay, i'll practise.": "Yes, I'll practise that.",
+        "okay, i'll practice.": "Yes, I'll practice that.",
+        "no, i've tried already.": "No, I tried that.",
+        "no, i'll buy mine.": "No, I'll buy some.",
+        "no, aim faster.": "No, reduce it faster.",
+        "no, half a lap.": "No, let's do half.",
+        "no, alternate days.": "No, try alternate days.",
+        "no, one more lap.": "No, do one more.",
+        "i'd love to try.": "Yes, I'd love that.",
+        "depends on your energy.": "It depends on energy.",
+        "no, stay put there.": "No, stay put.",
+        "no, i order online.": "No, I'll order online.",
+        "introduce me to her.": "Please introduce us soon.",
+        "okay, i will practise.": "Yes, I'll practise that.",
+        "yes, i will try.": "Yes, I'll try it.",
+        "it's hard telling.": "It's hard to tell.",
+        "it is hard telling.": "It's hard to tell.",
+        "no, inform instructor first.": "No, inform your instructor.",
+        "no, swim half lap.": "No, do half first.",
+        "no, rest first now.": "No, pause for now.",
+        "well, i do not.": "Well, I don't know.",
+        "not decided yet.": "I haven't decided yet.",
+        "not sure it's necessary.": "Maybe it isn't needed.",
+        "not sure it'll work.": "Maybe it won't work.",
+        "please stay close now.": "Please stay close.",
+        "i can't say sure.": "I really can't say.",
+        "not in deep water.": "No, avoid deep water.",
+        "no, not in deep.": "No, avoid deep water.",
+        "not now, rest first.": "No, rest a bit.",
+        "i will try that.": "Maybe, I'll try that.",
+        "warm up first then.": "Always warm up first.",
+        "that doesn't work.": "No, that doesn't work.",
+        "no, that fails.": "No, that doesn't work.",
+        "no, take days.": "No, try alternate days.",
+        "no, swim laps.": "No, do one more.",
     }
     s_lower = s.lower()
     repaired = exact_fixes.get(s_lower)
@@ -114,6 +163,12 @@ def smart_local_repair(text: str, intent: str, other_intents: List[str] = None) 
             repaired = repaired[0].upper() + repaired[1:]
         for typo, corr in COMMON_TYPOS.items():
             repaired = re.sub(rf'\b{typo}\b', corr, repaired, flags=re.IGNORECASE)
+        # Convert trailing ", please." on Request intents into leading "Please ..."
+        if intent.strip().lower() == "request" and re.search(r',\s*please\.$', repaired, flags=re.IGNORECASE):
+            stem = re.sub(r',\s*please\.$', '.', repaired, flags=re.IGNORECASE).strip()
+            if stem and not re.match(r"^I(?:'m|'ll|'ve|'d|\s)", stem):
+                stem = stem[0].lower() + stem[1:]
+            repaired = f"Please {stem}"
 
     ok, _, wc = verify_candidate_strict(repaired, intent, other_intents)
     if ok:
@@ -201,15 +256,15 @@ def _create_template_fallback(target_intent: str, other_intents: List[str], avoi
     with a varied pool per intent to prevent consecutive repetition (Rule 15).
     """
     templates_pool = {
-        "Agreement": ["Yes, that works.", "Yes, I agree completely.", "That makes total sense.", "Sure, sounds good.", "Yes, count me in."],
-        "Rejection": ["No, not right now.", "No, I'll pass today.", "No, let's skip that.", "No, that won't work.", "I'd rather not today."],
-        "Uncertain": ["I am not sure.", "Maybe, I'll decide later.", "It's hard to tell.", "I'm still unsure.", "We'll have to see."],
-        "Question": ["What happens next?", "Could you explain more?", "How did that feel?", "When do we start?", "What do you think?"],
-        "Suggestion": ["Try taking it slow.", "Maybe ask someone experienced.", "Start with the basics.", "Take a short break.", "Take one small step."],
-        "Disapproval": ["That sounds too harsh.", "That doesn't seem fair.", "That seems pretty risky.", "That doesn't seem wise.", "That wasn't very helpful."],
-        "Request": ["Please keep me posted.", "Please share those details.", "Let me know later.", "Please show me how.", "Please remind me later."],
-        "Gratitude": ["Thanks for telling me.", "Thanks for the advice.", "I appreciate your help.", "Thanks for sharing that.", "Thank you so much."],
-        "Apology": ["Sorry to hear that.", "Sorry, I can't today.", "Sorry you felt stressed.", "Sorry I missed that.", "Sorry, I am busy."]
+        "Agreement": ["Yes, that would help.", "Yes, that works well.", "Yes, I agree completely.", "Yes, count me in.", "Yes, that makes sense."],
+        "Rejection": ["No, I'll manage myself.", "No, not right now.", "No, I'll pass today.", "No, let's skip that.", "No, that won't work."],
+        "Uncertain": ["I'm still not sure.", "I am not sure.", "Maybe, I'll decide later.", "It's hard to tell.", "We'll have to see."],
+        "Question": ["Would that help?", "What happens next?", "Could you explain more?", "How did that feel?", "What do you think?"],
+        "Suggestion": ["Let's practise together.", "Try taking it slow.", "Start with the basics.", "Take a short break.", "Take one small step."],
+        "Disapproval": ["That's not practical.", "That sounds too harsh.", "That doesn't seem fair.", "That seems pretty risky.", "That doesn't seem wise."],
+        "Request": ["Please hold it steady.", "Please keep me posted.", "Please share those details.", "Please show me how.", "Please remind me later."],
+        "Gratitude": ["Thanks for your support.", "Thanks for telling me.", "Thanks for the advice.", "I appreciate your help.", "Thanks for sharing that."],
+        "Apology": ["Sorry about that.", "Sorry to hear that.", "Sorry, I can't today.", "Sorry you felt stressed.", "Sorry I missed that."]
     }
     
     forbidden_lower = {i.strip().lower() for i in other_intents if i}

@@ -435,6 +435,7 @@ async def inspect_uploaded_excel(file: UploadFile = File(...)):
 
     try:
         info = inspect_workbook(saved_path)
+        info["filename"] = original_name
         info["saved_token"] = safe_name
         return info
     except Exception as e:
@@ -803,12 +804,22 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
             cursor = conn.cursor()
             auto_correct_enabled = get_auto_correction_enabled(cursor)
 
-        # Step 2: Concurrent Batched Gemini Audit (20 conversations per batch, 3 workers)
-        BATCH_SIZE = 20
+        # Step 2: Concurrent Batched Gemini Audit (12 conversations per batch, 3 workers)
+        BATCH_SIZE = 12
         batches = [batch_inputs[i:i + BATCH_SIZE] for i in range(0, len(batch_inputs), BATCH_SIZE)]
         ai_results_by_conv: Dict[int, Any] = {}
         batch_phase_target = max(1, int(total * 0.7)) if batches else 0
         batch_done_rows = 0
+
+        def _collect_batch_results(res: Dict[str, Any]):
+            if res.get("success") and res.get("data") is not None:
+                raw_data = res["data"]
+                raw_list = raw_data if isinstance(raw_data, list) else (raw_data.get("results", []) if isinstance(raw_data, dict) else [])
+                for item_res in raw_list:
+                    if isinstance(item_res, dict):
+                        cid = item_res.get("conv_id")
+                        if cid is not None:
+                            ai_results_by_conv[int(cid)] = item_res
 
         def _process_batch(batch):
             res = audit_and_fix_batch_with_gemini(batch, model=model, fast_mode=True)
@@ -818,8 +829,27 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
             futures = [executor.submit(_process_batch, b) for b in batches]
             for fut in as_completed(futures):
                 batch, res = fut.result()
-                if res.get("success") and res.get("data") is not None:
-                    raw_data = res["data"]
+                _collect_batch_results(res)
+
+                batch_done_rows = min(total, batch_done_rows + len(batch))
+                with JOBS_LOCK:
+                    JOBS[job_id]["processed"] = min(batch_phase_target, int((batch_done_rows / total) * batch_phase_target))
+
+        # Recover any conversations dropped by transient batch timeouts/API glitches
+        missing_inputs = [item for item in batch_inputs if item["id"] not in ai_results_by_conv]
+        if missing_inputs:
+            retry_batches = [missing_inputs[i:i + 6] for i in range(0, len(missing_inputs), 6)]
+            for rb in retry_batches:
+                _collect_batch_results(audit_and_fix_batch_with_gemini(rb, model=model, fast_mode=True))
+
+        # Automatic targeted retry in smaller chunks (6 rows) for any batch omitted due to transient timeout/JSON flake
+        missing_inputs = [item for item in batch_inputs if int(item["id"]) not in ai_results_by_conv]
+        if missing_inputs:
+            retry_batches = [missing_inputs[i:i + 6] for i in range(0, len(missing_inputs), 6)]
+            for rb in retry_batches:
+                _, r_res = _process_batch(rb)
+                if r_res.get("success") and r_res.get("data") is not None:
+                    raw_data = r_res["data"]
                     raw_list = raw_data if isinstance(raw_data, list) else (raw_data.get("results", []) if isinstance(raw_data, dict) else [])
                     for item_res in raw_list:
                         if isinstance(item_res, dict):
@@ -827,9 +857,20 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                             if cid is not None:
                                 ai_results_by_conv[int(cid)] = item_res
 
-                batch_done_rows = min(total, batch_done_rows + len(batch))
-                with JOBS_LOCK:
-                    JOBS[job_id]["processed"] = min(batch_phase_target, int((batch_done_rows / total) * batch_phase_target))
+        # Automatic targeted retry in smaller chunks (6 rows) for any batch omitted due to transient timeout/JSON flake
+        missing_inputs = [item for item in batch_inputs if int(item["id"]) not in ai_results_by_conv]
+        if missing_inputs:
+            retry_batches = [missing_inputs[i:i + 6] for i in range(0, len(missing_inputs), 6)]
+            for rb in retry_batches:
+                _, r_res = _process_batch(rb)
+                if r_res.get("success") and r_res.get("data") is not None:
+                    raw_data = r_res["data"]
+                    raw_list = raw_data if isinstance(raw_data, list) else (raw_data.get("results", []) if isinstance(raw_data, dict) else [])
+                    for item_res in raw_list:
+                        if isinstance(item_res, dict):
+                            cid = item_res.get("conv_id")
+                            if cid is not None:
+                                ai_results_by_conv[int(cid)] = item_res
 
         # Step 3: Verify & Repair every suggestion strictly with Python, then persist
         issues_detected = 0
@@ -858,63 +899,75 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
             curr_intents = [r["current_intent"] for r in r_rows]
             recent_flat = [x for grp in running_window[-3:] for x in grp]
 
-            # Build strictly verified suggestions & rule records
-            verified_suggestions: List[Dict[str, Any]] = []
-            reply_eval_records: List[Dict[str, Any]] = []
-            reply_all_passed = [True, True, True]
-
-            # Gather planned intents across the 3 slots to guarantee Rule 6 uniqueness
-            planned_intents = list(curr_intents)
-            if len(ar_by_slot) == 3:
-                cand_intents = []
-                for idx in range(3):
-                    ar = ar_by_slot.get(idx, {})
-                    si = str(ar.get("suggested_intent") or curr_intents[idx]).strip().rstrip('.').strip()
-                    si = CANONICAL_INTENT_MAP.get(si.lower(), si)
-                    cand_intents.append(si)
-                planned_intents = cand_intents
-
-            # Enforce uniqueness on planned_intents
-            seen_intents = set()
-            for idx in range(3):
-                pi = planned_intents[idx]
-                if pi.lower() not in [a.lower() for a in ALLOWED_INTENTS] or pi.lower() in seen_intents:
-                    for avail in ALLOWED_INTENTS:
-                        if avail.lower() not in seen_intents:
-                            planned_intents[idx] = avail
-                            break
-                seen_intents.add(planned_intents[idx].lower())
-
+            # Pre-evaluate deterministic & AI rule results per slot before locking intents
             conv_rule6_failed = any(not cr["passed"] and cr["rule_id"] == 6 for cr in det["conversation_level"])
             conv_rule15_failed = any(not cr["passed"] and cr["rule_id"] == 15 for cr in det["conversation_level"])
 
+            reply_all_passed = [True, True, True]
+            slot_evals = []
             for idx, r_row in enumerate(r_rows):
                 det_rules = det["reply_level"].get(idx, [])
                 det_failed = [rr for rr in det_rules if not rr["passed"]]
-                if det_failed:
-                    reply_all_passed[idx] = False
-
                 rep_repeated_in_window = any(
                     SequenceMatcher(None, curr_replies[idx].strip().lower(), prev.strip().lower()).ratio() >= 0.90
                     for prev in recent_flat if prev and curr_replies[idx].strip()
                 )
-                if rep_repeated_in_window:
-                    reply_all_passed[idx] = False
-
                 ar = ar_by_slot.get(idx)
                 ai_failed_rules = []
                 if ar:
                     raw_ai_fails = ar.get("failed_rules", []) or []
-                    # Python is authoritative for deterministic rules 7, 14 — ignore LLM false positives on word count/punct
                     det_passed_ids = {rr["rule_id"] for rr in det_rules if rr["passed"]}
                     ai_failed_rules = [
                         f for f in raw_ai_fails
                         if isinstance(f, dict) and not (f.get("rule_id") in (7, 14) and f.get("rule_id") in det_passed_ids)
                     ]
-                    if len(ai_failed_rules) > 0:
-                        reply_all_passed[idx] = False
+                slot_ok = (len(det_failed) == 0) and (not rep_repeated_in_window) and (len(ai_failed_rules) == 0)
+                reply_all_passed[idx] = slot_ok
+                slot_needs_fix = (not slot_ok) or conv_rule6_failed or (conv_rule15_failed and rep_repeated_in_window)
+                slot_evals.append({
+                    "det_rules": det_rules,
+                    "det_failed": det_failed,
+                    "rep_repeated_in_window": rep_repeated_in_window,
+                    "ar": ar,
+                    "ai_failed_rules": ai_failed_rules,
+                    "needs_fix": slot_needs_fix,
+                })
 
-                needs_fix = (not reply_all_passed[idx]) or conv_rule6_failed or (conv_rule15_failed and rep_repeated_in_window)
+            # Lock untouched valid slot intents FIRST so modified slots can never collide with them
+            planned_intents = list(curr_intents)
+            seen_intents = set()
+            for idx in range(len(r_rows)):
+                if not slot_evals[idx]["needs_fix"]:
+                    orig_i = CANONICAL_INTENT_MAP.get(str(curr_intents[idx] or "").strip().rstrip('.').lower(), curr_intents[idx])
+                    if orig_i.lower() in [a.lower() for a in ALLOWED_INTENTS] and orig_i.lower() not in seen_intents:
+                        planned_intents[idx] = orig_i
+                        seen_intents.add(orig_i.lower())
+                    else:
+                        slot_evals[idx]["needs_fix"] = True
+
+            for idx in range(len(r_rows)):
+                if slot_evals[idx]["needs_fix"]:
+                    ar = slot_evals[idx]["ar"]
+                    cand_si = str((ar or {}).get("suggested_intent") or curr_intents[idx]).strip().rstrip('.').strip()
+                    cand_si = CANONICAL_INTENT_MAP.get(cand_si.lower(), cand_si)
+                    if cand_si.lower() in [a.lower() for a in ALLOWED_INTENTS] and cand_si.lower() not in seen_intents:
+                        planned_intents[idx] = cand_si
+                    else:
+                        planned_intents[idx] = next((avail for avail in ALLOWED_INTENTS if avail.lower() not in seen_intents), ALLOWED_INTENTS[0])
+                    seen_intents.add(planned_intents[idx].lower())
+
+            # Build strictly verified suggestions & rule records
+            verified_suggestions: List[Dict[str, Any]] = []
+            reply_eval_records: List[Dict[str, Any]] = []
+
+            for idx, r_row in enumerate(r_rows):
+                se = slot_evals[idx]
+                det_rules = se["det_rules"]
+                det_failed = se["det_failed"]
+                rep_repeated_in_window = se["rep_repeated_in_window"]
+                ar = se["ar"]
+                ai_failed_rules = se["ai_failed_rules"]
+                needs_fix = se["needs_fix"]
 
                 if needs_fix:
                     issues_detected += 1
@@ -941,6 +994,10 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                             has_semantic_fail = any(f.get("rule_id") in (1, 2, 10, 12) for f in ai_failed_rules)
                             local_fix = None if (has_semantic_fail or intent_changed or rep_repeated_in_window) else smart_local_repair(curr_replies[idx], sugg_intent, other_intents)
                             if local_fix:
+                                cand_local = local_fix["suggested_reply"].strip().lower()
+                                if any(SequenceMatcher(None, cand_local, prev.strip().lower()).ratio() >= 0.90 for prev in recent_flat if prev):
+                                    local_fix = None
+                            if local_fix:
                                 sugg_text = local_fix["suggested_reply"]
                                 sugg_intent = local_fix["suggested_intent"]
                                 if not fix_reason:
@@ -965,17 +1022,10 @@ def _execute_brutal_audit_job(job_id: str, dataset_id: int, auto_apply: bool, mo
                     if sugg_text:
                         fixes_generated += 1
                 else:
-                    # Already valid; keep sharper suggestion if AI supplied one and it passes Python checks
-                    if sugg_text:
-                        cand_ok, _, _ = verify_candidate_strict(sugg_text, sugg_intent, other_intents)
-                        if not cand_ok:
-                            sugg_text = curr_replies[idx]
-                            sugg_intent = curr_intents[idx]
-                    else:
-                        sugg_text = curr_replies[idx]
-                        sugg_intent = curr_intents[idx]
-                    if not fix_reason:
-                        fix_reason = "Original reply already complies with all 15 criteria."
+                    # Already valid across Python and AI audits: preserve original text and intent
+                    sugg_text = curr_replies[idx]
+                    sugg_intent = curr_intents[idx]
+                    fix_reason = "Original reply already complies with all 15 criteria."
 
                 verified_suggestions.append({
                     "rid": r_row["id"],

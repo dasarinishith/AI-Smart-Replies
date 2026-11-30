@@ -590,3 +590,150 @@ def test_20_final_polish_checks(tmp_path):
         with get_connection() as conn:
             conn.execute("DELETE FROM datasets WHERE id = ?", (ds_id,))
             conn.commit()
+
+
+def test_21_image_intent_prefix_rules():
+    """Verify strict No, (Rejection), Please (Request), ? (Question), and Agreement/Gratitude/Disapproval/Apology rules."""
+    from reply_generator import smart_local_repair
+
+    # Rejection MUST start with "No,"
+    ok_rej_bad, _ = check_intent_cue_mismatch("Not in deep water.", "Rejection")
+    ok_rej_bad2, _ = check_intent_cue_mismatch("Please skip that idea.", "Rejection")
+    ok_rej_ok, _ = check_intent_cue_mismatch("No, I'll manage myself.", "Rejection")
+    assert ok_rej_bad is False and ok_rej_bad2 is False and ok_rej_ok is True
+
+    # Request MUST start with "Please "
+    ok_req_bad, _ = check_intent_cue_mismatch("Keep me posted, please.", "Request")
+    ok_req_bad2, _ = check_intent_cue_mismatch("Show me next time.", "Request")
+    ok_req_ok, _ = check_intent_cue_mismatch("Please hold it steady.", "Request")
+    assert ok_req_bad is False and ok_req_bad2 is False and ok_req_ok is True
+
+    # Local repair converts trailing ", please." cleanly into leading "Please ..."
+    rep_req = smart_local_repair("Bring them along, please.", "Request")
+    assert rep_req and rep_req["suggested_reply"] == "Please bring them along."
+
+    # Non-compulsory Agreement works with or without "Yes,"
+    ok_agr1, _ = check_intent_cue_mismatch("Yes, that would help.", "Agreement")
+    ok_agr2, _ = check_intent_cue_mismatch("That sounds really helpful.", "Agreement")
+    assert ok_agr1 is True and ok_agr2 is True
+
+    # Examples from rule spec must all pass strict candidate verification
+    examples = [
+        ("Yes, that would help.", "Agreement"),
+        ("No, I'll manage myself.", "Rejection"),
+        ("Please hold it steady.", "Request"),
+        ("Would that help?", "Question"),
+        ("Let's practise together.", "Suggestion"),
+        ("I'm still not sure.", "Uncertain"),
+        ("That's not practical.", "Disapproval"),
+        ("Thanks for your support.", "Gratitude"),
+        ("Sorry about that.", "Apology"),
+    ]
+    for txt, intent in examples:
+        ok, reasons, _ = verify_candidate_strict(txt, intent, [])
+        assert ok is True, f"Rule example '{txt}' ({intent}) failed: {reasons}"
+
+
+def test_22_auto_apply_never_creates_duplicate_intent(monkeypatch):
+    """Verify _execute_brutal_audit_job keeps untouched valid intents locked so fixed slots never create Rule 6 duplicates."""
+    from database import get_connection
+    import main as app_main
+
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("INSERT INTO datasets (filename, sheet_name, total_conversations) VALUES ('_tmp_dup.xlsx', 'Smart Replies', 1)")
+        ds_id = cur.lastrowid
+        cur.execute("INSERT INTO conversations (dataset_id, row_index, original_chat) VALUES (?, 2, 'A: Hello.\nB: Breathe deeply while swimming.')", (ds_id,))
+        conv_id = cur.lastrowid
+        cur.execute("INSERT INTO replies (conversation_id, reply_index, original_reply_text, original_intent, current_reply_text, current_intent, status, word_count) VALUES (?, 1, 'Yes, that helps.', 'Agreement', 'Yes, that helps.', 'Agreement', 'valid', 3)", (conv_id,))
+        cur.execute("INSERT INTO replies (conversation_id, reply_index, original_reply_text, original_intent, current_reply_text, current_intent, status, word_count) VALUES (?, 2, 'Keep posted.', 'Request', 'Keep posted.', 'Request', 'invalid', 2)", (conv_id,))
+        cur.execute("INSERT INTO replies (conversation_id, reply_index, original_reply_text, original_intent, current_reply_text, current_intent, status, word_count) VALUES (?, 3, 'No, wait.', 'Uncertain', 'I am not sure.', 'Uncertain', 'valid', 4)", (conv_id,))
+        conn.commit()
+
+    def _mock_batch(items, model=None, fast_mode=True):
+        # Mock Gemini attempting to rewrite failing Slot 2 into 'Uncertain' (colliding with untouched Slot 3!)
+        return {
+            "success": True,
+            "data": {
+                "results": [{
+                    "conv_id": conv_id,
+                    "replies": [
+                        {"reply_index": 1, "passed_ai": True, "failed_rules": [], "needs_fix": False, "suggested_reply": "Yes, that helps.", "suggested_intent": "Agreement", "fix_reason": "OK"},
+                        {"reply_index": 2, "passed_ai": False, "failed_rules": [{"rule_id": 4, "rule_name": "Intent Accuracy", "reason": "Missing Please"}], "needs_fix": True, "suggested_reply": "Maybe I am unsure.", "suggested_intent": "Uncertain", "fix_reason": "Rewritten"},
+                        {"reply_index": 3, "passed_ai": True, "failed_rules": [], "needs_fix": False, "suggested_reply": "I am not sure.", "suggested_intent": "Uncertain", "fix_reason": "OK"},
+                    ]
+                }]
+            }
+        }
+
+    monkeypatch.setattr(app_main, "audit_and_fix_batch_with_gemini", _mock_batch)
+    try:
+        with app_main.JOBS_LOCK:
+            app_main.JOBS["_test_lock_job"] = {"job_id": "_test_lock_job", "dataset_id": ds_id, "auto_apply": True, "status": "starting", "processed": 0, "total": 1, "issues_detected": 0, "fixes_generated": 0, "fixes_applied": 0, "error": None}
+        app_main._execute_brutal_audit_job("_test_lock_job", ds_id, True, "gemini-3.5-flash-lite")
+
+        with get_connection() as conn:
+            st = conn.execute("SELECT status FROM conversations WHERE id = ?", (conv_id,)).fetchone()["status"]
+            rep_ints = [r["current_intent"] for r in conn.execute("SELECT current_intent FROM replies WHERE conversation_id = ? ORDER BY reply_index", (conv_id,)).fetchall()]
+            assert len(set(rep_ints)) == 3, f"Expected 3 unique intents, got {rep_ints}"
+            assert st == "approved"
+    finally:
+        with app_main.JOBS_LOCK:
+            app_main.JOBS.pop("_test_lock_job", None)
+        with get_connection() as conn:
+            conn.execute("DELETE FROM datasets WHERE id = ?", (ds_id,))
+            conn.commit()
+
+
+def test_23_grammar_and_sentence_formation_rules():
+    """Verify dropped-subject, missing-verb, missing-object, and awkward idiom fragments are caught and repaired cleanly."""
+    from reply_generator import smart_local_repair
+
+    bad_examples = [
+        ("Happened to me too.", "Agreement"),
+        ("Depends on your stamina.", "Uncertain"),
+        ("Hard to tell.", "Uncertain"),
+        ("Both arms together?", "Question"),
+        ("Which wall first?", "Question"),
+        ("Okay, I'll try.", "Agreement"),
+        ("Good point, I'll ask.", "Agreement"),
+        ("I wish that too.", "Agreement"),
+        ("No, half a lap.", "Rejection"),
+        ("No, I'll buy mine.", "Rejection"),
+        ("No, aim faster.", "Rejection"),
+        ("No, I've tried already.", "Rejection"),
+        ("No, I order online.", "Rejection"),
+        ("No, stay put there.", "Rejection"),
+        ("Depends on your energy.", "Uncertain"),
+        ("I'd love to try.", "Agreement"),
+        ("Okay, I will practise.", "Agreement"),
+        ("Yes, I will try.", "Agreement"),
+        ("It's hard telling.", "Uncertain"),
+        ("No, inform instructor first.", "Rejection"),
+        ("No, swim half lap.", "Rejection"),
+        ("No, rest first now.", "Rejection"),
+        ("Well, I do not.", "Uncertain"),
+        ("Not decided yet.", "Uncertain"),
+        ("Warm up first then.", "Suggestion"),
+        ("No, take days.", "Rejection"),
+        ("No, swim laps.", "Rejection"),
+    ]
+    for bad_txt, intent in bad_examples:
+        ok_g, _ = check_grammar_deterministic(bad_txt)
+        assert ok_g is False, f"Expected grammar rejection for '{bad_txt}'"
+        repaired = smart_local_repair(bad_txt, intent)
+        assert repaired is not None, f"Expected local repair for '{bad_txt}'"
+        ok_rep, reasons, _ = verify_candidate_strict(repaired["suggested_reply"], intent, [])
+        assert ok_rep is True, f"Repaired '{repaired['suggested_reply']}' failed: {reasons}"
+    assert smart_local_repair("I'd love to try.", "Agreement")["suggested_reply"] == "Yes, I'd love that."
+    # Valid 'then' idiom ("See a doctor then.") must NOT be flagged
+    assert check_grammar_deterministic("See a doctor then.")[0] is True
+    # Suggestion starting with "Please " must fail cue check; Uncertain starting with "I will" fails cue check
+    ok_pls_sugg, _, _ = verify_candidate_strict("Please warm up first.", "Suggestion", [])
+    assert ok_pls_sugg is False
+    ok_unc_commit, _, _ = verify_candidate_strict("I will try that.", "Uncertain", [])
+    assert ok_unc_commit is False
+    ok_goggles, _ = check_grammar_deterministic("Please explain how goggles.")
+    assert ok_goggles is False
+    for extra_bad in ("I can't say sure.", "No, not in deep.", "Warm up first then.", "No, take days."):
+        assert check_grammar_deterministic(extra_bad)[0] is False
